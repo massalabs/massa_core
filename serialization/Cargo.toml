@@ -5,6 +5,7 @@ authors = ["Massa Labs <info@massa.net>"]
 edition.workspace = true
 
 [features]
+u256 = ["dep:ruint"]
 
 [dependencies]
 displaydoc = {workspace = true}
@@ -12,6 +13,7 @@ thiserror = {workspace = true}
 nom = {workspace = true}
 unsigned-varint = {workspace = true, "features" = ["nom"]}
 num = {workspace = true}
+ruint = {workspace = true, optional = true}
 
 [dev-dependencies]
 paste = {workspace = true}

@@ -256,6 +256,126 @@ u64, U64VarIntSerializer, u64_buffer, U64VarIntDeserializer, "`u64`";
 u128, U128VarIntSerializer, u128_buffer, U128VarIntDeserializer, "`u128`"
 }
 
+#[cfg(feature = "u256")]
+/// Maximum number of bytes a `U256` can occupy when encoded as a LEB128 varint.
+/// `ceil(256 / 7) == 37`.
+const U256_VARINT_MAX_BYTES: usize = 37;
+
+#[cfg(feature = "u256")]
+/// Serializer for `ruint::aliases::U256` in a varint form.
+///
+/// Uses the same LEB128 wire format as [`U128VarIntSerializer`] (7 data bits +
+/// 1 continuation bit per byte), extended to a 256-bit accumulator. For any
+/// value that fits in a `u128` the byte sequence is **bit-identical** to what
+/// `U128VarIntSerializer` would produce, so small amounts pay no overhead
+/// compared to the previous `u128`-based serializer.
+#[derive(Clone)]
+pub struct U256VarIntSerializer;
+
+#[cfg(feature = "u256")]
+impl U256VarIntSerializer {
+    /// Create a basic serializer for `U256` in a varint form.
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(feature = "u256")]
+impl Default for U256VarIntSerializer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "u256")]
+impl Serializer<ruint::aliases::U256> for U256VarIntSerializer {
+    fn serialize(
+        &self,
+        value: &ruint::aliases::U256,
+        buffer: &mut Vec<u8>,
+    ) -> Result<(), SerializeError> {
+        let mut v = *value;
+        let mask = ruint::aliases::U256::from(0x7Fu64);
+        loop {
+            // Low 7 bits. `to::<u64>() as u8` is safe because we masked to 7 bits.
+            let low: u8 = (v & mask).to::<u64>() as u8;
+            v >>= 7;
+            if v.is_zero() {
+                buffer.push(low);
+                return Ok(());
+            } else {
+                buffer.push(low | 0x80);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "u256")]
+/// Deserializer for `ruint::aliases::U256` in a varint form.
+///
+/// Mirrors [`U128VarIntDeserializer`] semantics: reads LEB128 bytes until a
+/// byte without the continuation bit is found, then validates that the
+/// decoded value falls within the configured inclusive/exclusive bounds.
+#[derive(Clone)]
+pub struct U256VarIntDeserializer {
+    range: (Bound<ruint::aliases::U256>, Bound<ruint::aliases::U256>),
+}
+
+#[cfg(feature = "u256")]
+impl U256VarIntDeserializer {
+    /// Create a basic deserializer for `U256` in a varint form.
+    pub const fn new(min: Bound<ruint::aliases::U256>, max: Bound<ruint::aliases::U256>) -> Self {
+        Self { range: (min, max) }
+    }
+}
+
+#[cfg(feature = "u256")]
+impl Deserializer<ruint::aliases::U256> for U256VarIntDeserializer {
+    fn deserialize<'a, E: ParseError<&'a [u8]> + ContextError<&'a [u8]>>(
+        &self,
+        buffer: &'a [u8],
+    ) -> IResult<&'a [u8], ruint::aliases::U256, E> {
+        context("Failed U256 varint deserialization", |input: &'a [u8]| {
+            let mut value = ruint::aliases::U256::ZERO;
+            let mut shift: u32 = 0;
+            for i in 0..U256_VARINT_MAX_BYTES {
+                let byte = *input.get(i).ok_or_else(|| {
+                    nom::Err::Error(ParseError::from_error_kind(
+                        input,
+                        nom::error::ErrorKind::Eof,
+                    ))
+                })?;
+                let low7 = (byte & 0x7F) as u64;
+                // On the 37th (last) byte, only 4 bits fit in U256 (256 - 36*7 = 4).
+                // Reject any encoding that would overflow.
+                if i == U256_VARINT_MAX_BYTES - 1 && low7 > 0x0F {
+                    return Err(nom::Err::Error(ParseError::from_error_kind(
+                        input,
+                        nom::error::ErrorKind::Fail,
+                    )));
+                }
+                value |= ruint::aliases::U256::from(low7) << shift;
+                if byte & 0x80 == 0 {
+                    if !self.range.contains(&value) {
+                        return Err(nom::Err::Error(ParseError::from_error_kind(
+                            input,
+                            nom::error::ErrorKind::Fail,
+                        )));
+                    }
+                    return Ok((&input[i + 1..], value));
+                }
+                shift += 7;
+            }
+            // 37 bytes read and continuation bit still set: malformed input.
+            Err(nom::Err::Error(ParseError::from_error_kind(
+                input,
+                nom::error::ErrorKind::Fail,
+            )))
+        })
+        .parse(buffer)
+    }
+}
+
 #[derive(Clone)]
 pub struct OptionSerializer<T, ST>
 where
@@ -477,9 +597,6 @@ where
                     }),
                 )),
                 |(numer, denom)| {
-                    // A zero denominator is not a representable ratio: reject it as a
-                    // parse error instead of letting `Ratio::new` panic (which could
-                    // abort DB/bootstrap validation paths).
                     if num::Zero::is_zero(&denom) {
                         None
                     } else {
@@ -743,21 +860,92 @@ mod tests {
         let err = result.unwrap_err();
         assert_eq!(format!("{}", err), "Parsing Error: Ratio<_> deserializer failed / denom deser failed / Failed u64 deserialization / Fail / Input: [4]\n");
     }
+}
+
+#[cfg(test)]
+mod ratio_tests {
+    use super::*;
+    use std::ops::Bound::Included;
+
+    // Test utility, not an acceptance scenario.
+    fn ratio_deserializer() -> RatioDeserializer<u64, U64VarIntDeserializer> {
+        RatioDeserializer::new(U64VarIntDeserializer::new(Included(0), Included(u64::MAX)))
+    }
 
     #[test]
-    fn test_ratio_deserializer_rejects_zero_denominator() {
-        // numer = 1, denom = 0, each encoded as a single-byte u64 varint.
-        // A zero denominator must be rejected as a parse error instead of
-        // panicking inside `Ratio::new`.
-        let buffer = vec![1u8, 0u8];
-        let ratio_deserializer = super::RatioDeserializer::new(super::U64VarIntDeserializer::new(
-            std::ops::Bound::Included(0),
-            std::ops::Bound::Included(u64::MAX),
-        ));
-        let result = ratio_deserializer.deserialize::<DeserializeError>(&buffer);
-        assert!(
-            result.is_err(),
-            "a zero denominator must produce a deserialization error, not a panic"
-        );
+    fn ratio_decoding_rejects_zero_denominator() {
+        for numerator in [0, 1, u64::MAX] {
+            let mut input = Vec::new();
+            U64VarIntSerializer::new()
+                .serialize(&numerator, &mut input)
+                .unwrap();
+            input.push(0);
+            let result = ratio_deserializer().deserialize::<DeserializeError>(&input);
+            assert!(matches!(result, Err(nom::Err::Error(_))));
+        }
+    }
+
+    #[test]
+    fn ratio_decoding_preserves_valid_values_and_bytes() {
+        for (input, numerator, denominator, encoded) in [
+            ([0, 1, 42], 0, 1, [0, 1]),
+            ([1, 1, 42], 1, 1, [1, 1]),
+            ([3, 4, 42], 3, 4, [3, 4]),
+            ([6, 8, 42], 3, 4, [3, 4]),
+        ] {
+            let (rest, value) = ratio_deserializer()
+                .deserialize::<DeserializeError>(&input)
+                .unwrap();
+            assert_eq!(rest, &[42]);
+            assert_eq!((*value.numer(), *value.denom()), (numerator, denominator));
+            let mut output = Vec::new();
+            RatioSerializer::new(U64VarIntSerializer::new())
+                .serialize(&value, &mut output)
+                .unwrap();
+            assert_eq!(output, encoded);
+        }
+    }
+
+    #[test]
+    fn ratio_decoding_preserves_truncated_and_bounded_errors() {
+        for input in [&[][..], &[3][..], &[3, 0x80][..]] {
+            assert!(ratio_deserializer()
+                .deserialize::<DeserializeError>(input)
+                .is_err());
+        }
+        let bounded = RatioDeserializer::new(U64VarIntDeserializer::new(Included(1), Included(10)));
+        for input in [[0, 3], [11, 3], [3, 11]] {
+            assert!(bounded.deserialize::<DeserializeError>(&input).is_err());
+        }
+        let (rest, value) = bounded.deserialize::<DeserializeError>(&[2, 4]).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!((*value.numer(), *value.denom()), (1, 2));
+    }
+
+    #[cfg(feature = "u256")]
+    #[test]
+    fn u256_encoding_preserves_boundaries() {
+        use ruint::aliases::U256;
+        let mut maximum = vec![0xff; 36];
+        maximum.push(0x0f);
+        for (value, expected) in [
+            (U256::ZERO, vec![0]),
+            (U256::from(127u64), vec![0x7f]),
+            (U256::from(128u64), vec![0x80, 1]),
+            (U256::MAX, maximum),
+        ] {
+            let mut encoded = Vec::new();
+            U256VarIntSerializer::new()
+                .serialize(&value, &mut encoded)
+                .unwrap();
+            assert_eq!(encoded, expected);
+            encoded.push(42);
+            let (rest, decoded) =
+                U256VarIntDeserializer::new(Included(U256::ZERO), Included(U256::MAX))
+                    .deserialize::<DeserializeError>(&encoded)
+                    .unwrap();
+            assert_eq!(decoded, value);
+            assert_eq!(rest, &[42]);
+        }
     }
 }
