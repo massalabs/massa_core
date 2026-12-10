@@ -11,6 +11,11 @@ members = [
 ]
 resolver = "2"
 
+[profile.dev.package."*"]
+# No debug info for dependencies: test builds are ~3.5x smaller on disk.
+# Workspace members are not matched by "*" and keep full debug info.
+debug = false
+
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
