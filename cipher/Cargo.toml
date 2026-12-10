@@ -1,0 +1,11 @@
+[package]
+name = "core_cipher"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+displaydoc = {workspace = true}
+thiserror = {workspace = true}
+aes-gcm = {workspace = true}
+pbkdf2 = {workspace = true}
+rand = {workspace = true}

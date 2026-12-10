@@ -1,0 +1,39 @@
+# massa_core
+
+Generic libraries shared by the Massa, C-layer and P-layer blockchains.
+
+| Crate | Directory | Purpose |
+|-------|-----------|---------|
+| `core_serialization` | `serialization` | `Serializer` / `Deserializer` traits and varint, bytes, collection (de)serializers |
+| `core_hash` | `hash` | BLAKE3 `Hash` and `HashXof` |
+| `core_signature` | `signature` | Ed25519 keys and signatures, batch verification |
+| `core_time` | `time` | `CoreTime`, unsigned milliseconds since the Unix epoch |
+| `core_cipher` | `cipher` | AES-GCM encryption with a PBKDF2-derived key |
+| `core_logging` | `logging` | `core_trace!` macro |
+| `core_channel` | `channel` | crossbeam channel with prometheus metrics |
+| `mockall_wrap` | `mockall-wrap` | test-only proc-macro sharing mockall expectations between clones |
+
+These crates do not depend on any chain model or on the gRPC protobuf crates: chain specific
+code (models, gRPC mappings, metrics) stays in each blockchain repository.
+
+## Usage
+
+```toml
+[workspace.dependencies]
+core_hash = { git = "https://github.com/massalabs/massa_core.git", rev = "<commit>" }
+```
+
+To work against a local checkout, add to the blockchain workspace `Cargo.toml`:
+
+```toml
+[patch."https://github.com/massalabs/massa_core.git"]
+core_hash = { path = "../massa_core/hash" }
+```
+
+## Development
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
