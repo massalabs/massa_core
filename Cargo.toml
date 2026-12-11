@@ -5,6 +5,7 @@ members = [
   "hash",
   "logging",
   "mockall-wrap",
+  "primitives",
   "serialization",
   "signature",
   "time",
@@ -26,6 +27,7 @@ core_channel = { path = "./channel" }
 core_cipher = { path = "./cipher" }
 core_hash = { path = "./hash" }
 core_logging = { path = "./logging" }
+core_primitives = { path = "./primitives" }
 core_serialization = { path = "./serialization" }
 core_signature = { path = "./signature" }
 core_time = { path = "./time" }
@@ -34,6 +36,7 @@ mockall_wrap = { path = "./mockall-wrap" }
 # Common dependencies
 transition = { git = "https://github.com/massalabs/transition.git", "rev" = "93fa3bf82f9f5ff421c78536879b7fd1b948ca75" }
 aes-gcm = "0.10"
+bitvec = "1.0"
 blake3 = "=1.5"
 bs58 = "=0.5"
 crossbeam = "0.8"
@@ -41,13 +44,16 @@ displaydoc = "0.2"
 ed25519-dalek = { version = "=2.1", features = ["rand_core", "zeroize"] }
 nom = "=7.1"
 num = "=0.4"
+num_enum = "0.7"
 paste = "1.0"
 pbkdf2 = { version = "=0.12", features = ["simple"] }
 prometheus = "0.13"
 rand = "0.8"
+rust_decimal = { version = "1.32", default-features = false }
 ruint = { version = "=1.17.2", features = ["serde"] }
 serde = "1.0"
 serde_json = "1.0"
+serde_with = "3.3"
 serial_test = "2.0"
 thiserror = "1.0"
 time = "0.3"

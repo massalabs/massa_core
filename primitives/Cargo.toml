@@ -1,0 +1,29 @@
+[package]
+name = "core_primitives"
+version.workspace = true
+authors = ["Massa Labs <info@massa.net>"]
+edition.workspace = true
+
+[features]
+test-exports = []
+
+[dependencies]
+bitvec = { workspace = true, "features" = ["serde"] }
+bs58 = { workspace = true, "features" = ["check"] }
+displaydoc = { workspace = true }
+nom = { workspace = true }
+num = { workspace = true, "features" = ["serde"] }
+num_enum = { workspace = true }
+rust_decimal = { workspace = true }
+serde = { workspace = true, "features" = ["derive"] }
+serde_with = { workspace = true }
+thiserror = { workspace = true }
+transition = { workspace = true }
+core_hash = { workspace = true }
+core_serialization = { workspace = true }
+core_signature = { workspace = true }
+core_time = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+serial_test = { workspace = true }
