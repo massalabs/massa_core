@@ -303,24 +303,9 @@ impl CompositePublicKey {
         representative: &[u8],
         signature: &CompositeSignatureBytes,
     ) -> Result<(), CoreSignatureError> {
-        let (mldsa_signature, ed25519_signature) =
-            signature.0.split_at(COMPOSITE_MLDSA.signature_size);
-        UnparsedPublicKey::new(
-            COMPOSITE_MLDSA.verification,
-            &self.bytes[..COMPOSITE_MLDSA.public_key_size],
-        )
-        .verify(representative, mldsa_signature)
-        .map_err(|_| {
-            CoreSignatureError::SignatureError(
-                "Signature verification failed: invalid ML-DSA-65 component of an \
-                 ML-DSA-65+Ed25519 signature"
-                    .to_string(),
-            )
-        })?;
-        let ed25519_signature =
-            ed25519_dalek::Signature::from_bytes(ed25519_signature.try_into().expect("64 bytes"));
+        self.verify_mldsa_component(representative, signature)?;
         self.ed25519
-            .verify(representative, &ed25519_signature)
+            .verify(representative, &signature.ed25519_component())
             .map_err(|err| {
                 CoreSignatureError::SignatureError(format!(
                     "Signature verification failed: invalid Ed25519 component of an \
@@ -331,10 +316,50 @@ impl CompositePublicKey {
     }
 }
 
+impl CompositePublicKey {
+    /// Checks the ML-DSA-65 component of the composite signature `signature` of the message
+    /// representative `representative` (empty ML-DSA context). Half of the check: the Ed25519
+    /// component is checked by the caller, alone or in a batch (`verify_signature_batch`).
+    fn verify_mldsa_component(
+        &self,
+        representative: &[u8],
+        signature: &CompositeSignatureBytes,
+    ) -> Result<(), CoreSignatureError> {
+        UnparsedPublicKey::new(
+            COMPOSITE_MLDSA.verification,
+            &self.bytes[..COMPOSITE_MLDSA.public_key_size],
+        )
+        .verify(representative, signature.mldsa_component())
+        .map_err(|_| {
+            CoreSignatureError::SignatureError(
+                "Signature verification failed: invalid ML-DSA-65 component of an \
+                 ML-DSA-65+Ed25519 signature"
+                    .to_string(),
+            )
+        })
+    }
+}
+
 /// Bytes of a version 1 signature, `mldsaSig || ed25519Sig`. Shared and on the heap, so that
 /// a `Signature` of any version stays small and cheap to clone.
 #[derive(Clone, PartialEq, Eq)]
 struct CompositeSignatureBytes(Arc<[u8]>);
+
+impl CompositeSignatureBytes {
+    /// The ML-DSA-65 component, `mldsaSig`
+    fn mldsa_component(&self) -> &[u8] {
+        &self.0[..COMPOSITE_MLDSA.signature_size]
+    }
+
+    /// The Ed25519 component, `ed25519Sig`
+    fn ed25519_component(&self) -> ed25519_dalek::Signature {
+        ed25519_dalek::Signature::from_bytes(
+            self.0[COMPOSITE_MLDSA.signature_size..]
+                .try_into()
+                .expect("64 bytes"),
+        )
+    }
+}
 
 impl std::fmt::Debug for CompositeSignatureBytes {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -1817,8 +1842,15 @@ impl Deserializer<Signature> for SignatureDeserializer {
 
 /// Verifies a batch of signatures.
 ///
-/// Ed25519 entries (version 0) are verified together as one batch. Version 1 entries have no
-/// batch verification and are verified one by one.
+/// The Ed25519 signatures of the batch are verified together, as one batch: those of the
+/// version 0 entries and the Ed25519 components of the version 1 (ML-DSA-65+Ed25519) entries,
+/// whose ML-DSA-65 components are verified one by one.
+///
+/// The batch equation of ed25519-dalek draws its coefficients from the whole batch,
+/// deterministically: the same batch gets the same verdict on every machine, but a crafted
+/// signature (with a small-order component) can pass in one batch and fail alone or in
+/// another. A caller whose verdicts must agree between nodes builds the same batches on every
+/// node.
 pub fn verify_signature_batch(
     batch: &[(Hash, Signature, PublicKey)],
 ) -> Result<(), CoreSignatureError> {
@@ -1833,22 +1865,32 @@ pub fn verify_signature_batch(
         return public_key.verify_signature(hash, signature);
     }
 
-    // otherwise, use batch verification for the Ed25519 entries
-    let mut hashes = Vec::with_capacity(batch.len());
+    // otherwise, use batch verification for the Ed25519 signatures: the message of a version 0
+    // entry is its hash, that of a version 1 entry its composite message representative
+    let mut messages: Vec<Cow<[u8]>> = Vec::with_capacity(batch.len());
     let mut signatures = Vec::with_capacity(batch.len());
     let mut public_keys = Vec::with_capacity(batch.len());
 
     for (hash, signature_, public_key_) in batch.iter() {
         match (signature_, public_key_) {
             (Signature::SignatureV0(s), PublicKey::PublicKeyV0(pk)) => {
-                hashes.push(hash.to_bytes().as_slice());
+                messages.push(Cow::Borrowed(hash.to_bytes().as_slice()));
                 signatures.push(s.ed25519);
                 public_keys.push(pk.ed25519);
             }
-            // no batch verification for version 1
+            (Signature::SignatureV1(s), PublicKey::PublicKeyV1(pk)) => {
+                let representative = composite_message_representative(hash.to_bytes(), &[]);
+                pk.composite
+                    .verify_mldsa_component(&representative, &s.composite)?;
+                messages.push(Cow::Owned(representative));
+                signatures.push(s.composite.ed25519_component());
+                public_keys.push(pk.composite.ed25519);
+            }
+            // a signature and a key of different versions: refused
             _ => public_key_.verify_signature(hash, signature_)?,
         }
     }
+    let hashes: Vec<&[u8]> = messages.iter().map(Cow::as_ref).collect();
 
     match hashes.len() {
         0 => Ok(()),
@@ -2158,6 +2200,30 @@ mod tests {
         let mut wrong = batch.clone();
         wrong[2].0 = Hash::compute_from("z".as_bytes());
         assert!(verify_signature_batch(&wrong).is_err());
+        // a version 1 entry with only one wrong component fails the batch: its ML-DSA-65
+        // component is checked alone, its Ed25519 component within the Ed25519 batch
+        let flip = |signature: &Signature, at: usize| {
+            let mut bytes = signature.to_bytes();
+            bytes[at] ^= 1;
+            Signature::from_bytes(&bytes).unwrap()
+        };
+        // the version varint is one byte; the Ed25519 component's `s` starts 32 bytes after it
+        let ed25519_s = 1 + COMPOSITE_MLDSA.signature_size + 32;
+        for at in [1 + 100, ed25519_s] {
+            let mut wrong = batch.clone();
+            wrong[3].1 = flip(&batch[3].1, at);
+            assert!(batch[3]
+                .2
+                .verify_signature(&batch[3].0, &wrong[3].1)
+                .is_err());
+            assert!(verify_signature_batch(&wrong).is_err());
+            // and alone in an Ed25519 batch with version 0 entries
+            let wrong = vec![
+                entry(0, "q"),
+                (batch[3].0, wrong[3].1.clone(), batch[3].2.clone()),
+            ];
+            assert!(verify_signature_batch(&wrong).is_err());
+        }
         // a version 1 signature under a version 0 key, and the reverse, fail the batch
         let mut wrong = batch.clone();
         wrong[1].2 = batch[0].2.clone();
