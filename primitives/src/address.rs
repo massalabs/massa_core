@@ -7,7 +7,7 @@ use core_serialization::{
     DeserializeError, Deserializer, SerializeError, Serializer, U64VarIntDeserializer,
     U64VarIntSerializer,
 };
-use core_signature::{PublicKey, PublicKeyV0};
+use core_signature::PublicKey;
 use nom::error::{context, ContextError, ErrorKind, ParseError};
 use nom::{IResult, Parser};
 use serde::{Deserialize, Serialize};
@@ -275,11 +275,10 @@ impl UserAddress {
 
     /// Computes the address associated with the given public key
     fn from_public_key(public_key: &PublicKey) -> Self {
-        match public_key {
-            PublicKey::PublicKeyV0(pk) => {
-                UserAddressVariant!["0"](<UserAddress!["0"]>::from_public_key(pk))
-            }
-        }
+        // Whatever the version of the public key, the address is a version 0 address: the hash
+        // of the public key bytes. These bytes start with the key version, so keys of
+        // different versions cannot give the same address.
+        UserAddressVariant!["0"](<UserAddress!["0"]>::from_public_key(public_key))
     }
 
     fn from_str_without_prefixed_type(s: &str) -> Result<Self, ModelsError> {
@@ -361,9 +360,9 @@ impl UserAddress {
     }
 }
 
-#[transition::impl_version(versions("0"), structures("UserAddress", "PublicKey"))]
+#[transition::impl_version(versions("0"), structures("UserAddress"))]
 impl UserAddress {
-    /// Computes address associated with given public key
+    /// Computes address associated with given public key (of any version)
     pub fn from_public_key(public_key: &PublicKey) -> Self {
         UserAddress(Hash::compute_from(&public_key.to_bytes()))
     }
@@ -667,6 +666,44 @@ mod test {
     const THREAD_COUNT: u8 = 32;
 
     use super::*;
+
+    /// The address of a version 0 key is what it was before keys had another version: the
+    /// value below was computed on the commit before version 1 keys were added.
+    #[test]
+    fn test_address_of_a_version_0_key_is_unchanged() {
+        let mut bytes = vec![0u8];
+        bytes.extend_from_slice(&[1u8; 32]);
+        let public_key = core_signature::KeyPair::from_bytes(&bytes)
+            .unwrap()
+            .get_public_key();
+        assert_eq!(
+            public_key.to_string(),
+            "P1241gerYcVAvfk7Vc6gFuqBje5CfVJxT1fgzkym5cq2qthgoo1C"
+        );
+        assert_eq!(
+            Address::from_public_key(&public_key).to_string(),
+            "AU1291A7JsTAmhX7o46QVWbBCntSnHrk6hhANk9UxpFZ2ckucgkJQ"
+        );
+    }
+
+    /// A version 1 key has an address too: a version 0 address, the hash of the versioned
+    /// public key bytes, so not the address of any version 0 key made from the same secret.
+    #[test]
+    fn test_address_of_a_version_1_key() {
+        let secret = [1u8; 32];
+        let key_of = |version: u8| {
+            let mut bytes = vec![version];
+            bytes.extend_from_slice(&secret);
+            core_signature::KeyPair::from_bytes(&bytes)
+                .unwrap()
+                .get_public_key()
+        };
+        let address = Address::from_public_key(&key_of(1));
+        assert!(matches!(address, Address::User(_)));
+        assert!(address.to_string().starts_with("AU"));
+        assert_ne!(address, Address::from_public_key(&key_of(0)));
+        assert_eq!(Address::from_str(&address.to_string()).unwrap(), address);
+    }
 
     #[test]
     fn test_address() {

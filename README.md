@@ -6,7 +6,7 @@ Generic libraries shared by the Massa, C-layer and P-layer blockchains.
 |-------|-----------|---------|
 | `core_serialization` | `serialization` | `Serializer` / `Deserializer` traits and varint, bytes, collection (de)serializers |
 | `core_hash` | `hash` | BLAKE3 `Hash` and `HashXof` |
-| `core_signature` | `signature` | Ed25519 keys and signatures, batch verification |
+| `core_signature` | `signature` | versioned keys and signatures: Ed25519 (version 0) and the hybrid ML-DSA-65 + Ed25519 (version 1), batch verification |
 | `core_time` | `time` | `CoreTime`, unsigned milliseconds since the Unix epoch |
 | `core_primitives` | `primitives` | base models: `Slot`, `Amount`, `Address`, `BlockId`, `Operation`, `SecureShare`, `PreHashMap`, `ModelsError`... |
 | `core_cipher` | `cipher` | AES-GCM encryption with a PBKDF2-derived key |
