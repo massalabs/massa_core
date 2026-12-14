@@ -83,3 +83,42 @@ impl CoreChannel {
         (sender, receiver)
     }
 }
+
+#[cfg(test)]
+mod channel_metrics_tests {
+    use super::CoreChannel;
+    use std::time::{Duration, Instant};
+
+    fn registered(name: &str) -> bool {
+        prometheus::gather()
+            .iter()
+            .any(|family| family.name() == format!("{name}_channel_actual_size"))
+    }
+
+    /// A receive timeout leaves the channel alive, so its metrics stay registered;
+    /// only a disconnection unregisters them.
+    #[test]
+    fn channel_metrics_survive_receive_timeouts() {
+        let name = "channel_metrics_survive_receive_timeouts";
+        let (sender, receiver) = CoreChannel::new::<u8>(name.to_string(), Some(1));
+        // with test-exports, CoreChannel::new does not register the metrics: do it as new would
+        #[cfg(feature = "test-exports")]
+        {
+            prometheus::register(Box::new(receiver.actual_len.clone())).unwrap();
+            prometheus::register(Box::new(receiver.received.clone())).unwrap();
+        }
+        assert!(registered(name));
+        assert!(receiver.recv_timeout(Duration::from_millis(1)).is_err());
+        assert!(receiver.recv_deadline(Instant::now()).is_err());
+        assert!(
+            registered(name),
+            "a timeout unregistered the channel metrics"
+        );
+        drop(sender);
+        assert!(receiver.recv_timeout(Duration::from_millis(1)).is_err());
+        assert!(
+            !registered(name),
+            "a disconnection keeps the channel metrics"
+        );
+    }
+}
