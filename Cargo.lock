@@ -539,6 +539,7 @@ dependencies = [
  "num",
  "paste",
  "ruint",
+ "serde",
  "thiserror 1.0.69",
  "unsigned-varint 0.8.0",
 ]

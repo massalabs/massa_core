@@ -159,58 +159,19 @@ impl ::serde::Serialize for SCAddress {
 
 impl<'de> ::serde::Deserialize<'de> for Address {
     fn deserialize<D: ::serde::Deserializer<'de>>(d: D) -> Result<Address, D::Error> {
-        if d.is_human_readable() {
-            struct AddressVisitor;
-
-            impl<'de> ::serde::de::Visitor<'de> for AddressVisitor {
-                type Value = Address;
-
-                fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                    formatter.write_str("A + {U | S} + base58::encode(version + hash)")
-                }
-
-                fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
-                where
-                    E: ::serde::de::Error,
-                {
-                    if let Ok(v_str) = std::str::from_utf8(v) {
-                        Address::from_str(v_str).map_err(E::custom)
-                    } else {
-                        Err(E::invalid_value(::serde::de::Unexpected::Bytes(v), &self))
-                    }
-                }
-
-                fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
-                where
-                    E: ::serde::de::Error,
-                {
-                    Address::from_str(v).map_err(E::custom)
-                }
-            }
-            d.deserialize_str(AddressVisitor)
-        } else {
-            struct BytesVisitor;
-
-            impl<'de> ::serde::de::Visitor<'de> for BytesVisitor {
-                type Value = Address;
-
-                fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                    formatter.write_str("[u64varint-of-addr-variant][u64varint-of-version][bytes]")
-                }
-
-                fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
-                where
-                    E: ::serde::de::Error,
-                {
-                    AddressDeserializer::new()
-                        .deserialize::<DeserializeError>(v)
-                        .map_err(E::custom)
-                        .map(|r| r.1)
-                }
-            }
-
-            d.deserialize_bytes(BytesVisitor)
-        }
+        core_serialization::serde_str_or_bytes::deserialize_str_or_bytes(
+            d,
+            "A + {U | S} + base58::encode(version + hash)",
+            Address::from_str,
+            "[u64varint-of-addr-variant][u64varint-of-version][bytes]",
+            |v| {
+                AddressDeserializer::new()
+                    .deserialize::<DeserializeError>(v)
+                    .map(|r| r.1)
+                    // the nom error borrows the input: keep its message only
+                    .map_err(|e| e.to_string())
+            },
+        )
     }
 }
 

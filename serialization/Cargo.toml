@@ -13,6 +13,7 @@ thiserror = {workspace = true}
 nom = {workspace = true}
 unsigned-varint = {workspace = true, "features" = ["nom"]}
 num = {workspace = true}
+serde = {workspace = true}
 ruint = {workspace = true, optional = true}
 
 [dev-dependencies]
