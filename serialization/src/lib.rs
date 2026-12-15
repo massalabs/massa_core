@@ -1,3 +1,5 @@
+pub mod serde_str_or_bytes;
+
 use std::{
     collections::VecDeque,
     fmt::{Debug, Display},

@@ -794,34 +794,11 @@ impl<'de> ::serde::Deserialize<'de> for PublicKey {
     /// ```
     ///
     fn deserialize<D: ::serde::Deserializer<'de>>(d: D) -> Result<PublicKey, D::Error> {
-        struct Base58CheckVisitor;
-
-        impl<'de> ::serde::de::Visitor<'de> for Base58CheckVisitor {
-            type Value = PublicKey;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                formatter.write_str("an ASCII base58check string")
-            }
-
-            fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
-            where
-                E: ::serde::de::Error,
-            {
-                if let Ok(v_str) = std::str::from_utf8(v) {
-                    PublicKey::from_str(v_str).map_err(E::custom)
-                } else {
-                    Err(E::invalid_value(::serde::de::Unexpected::Bytes(v), &self))
-                }
-            }
-
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
-            where
-                E: ::serde::de::Error,
-            {
-                PublicKey::from_str(v).map_err(E::custom)
-            }
-        }
-        d.deserialize_str(Base58CheckVisitor)
+        core_serialization::serde_str_or_bytes::deserialize_from_str(
+            d,
+            "an ASCII base58check string",
+            PublicKey::from_str,
+        )
     }
 }
 
@@ -1135,55 +1112,13 @@ impl<'de> ::serde::Deserialize<'de> for Signature {
     /// ```
     ///
     fn deserialize<D: ::serde::Deserializer<'de>>(d: D) -> Result<Signature, D::Error> {
-        if d.is_human_readable() {
-            struct SignatureVisitor;
-
-            impl<'de> ::serde::de::Visitor<'de> for SignatureVisitor {
-                type Value = Signature;
-
-                fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                    formatter.write_str("an ASCII base58check string")
-                }
-
-                fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
-                where
-                    E: ::serde::de::Error,
-                {
-                    if let Ok(v_str) = std::str::from_utf8(v) {
-                        Signature::from_str(v_str).map_err(E::custom)
-                    } else {
-                        Err(E::invalid_value(::serde::de::Unexpected::Bytes(v), &self))
-                    }
-                }
-
-                fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
-                where
-                    E: ::serde::de::Error,
-                {
-                    Signature::from_str(v).map_err(E::custom)
-                }
-            }
-            d.deserialize_str(SignatureVisitor)
-        } else {
-            struct BytesVisitor;
-
-            impl<'de> ::serde::de::Visitor<'de> for BytesVisitor {
-                type Value = Signature;
-
-                fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                    formatter.write_str("a bytestring")
-                }
-
-                fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
-                where
-                    E: ::serde::de::Error,
-                {
-                    Signature::from_bytes(v).map_err(E::custom)
-                }
-            }
-
-            d.deserialize_bytes(BytesVisitor)
-        }
+        core_serialization::serde_str_or_bytes::deserialize_str_or_bytes(
+            d,
+            "an ASCII base58check string",
+            Signature::from_str,
+            "a bytestring",
+            Signature::from_bytes,
+        )
     }
 }
 

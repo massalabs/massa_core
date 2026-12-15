@@ -302,55 +302,13 @@ impl<'de> ::serde::Deserialize<'de> for Hash {
     /// ```
     ///
     fn deserialize<D: ::serde::Deserializer<'de>>(d: D) -> Result<Hash, D::Error> {
-        if d.is_human_readable() {
-            struct Base58CheckVisitor;
-
-            impl<'de> ::serde::de::Visitor<'de> for Base58CheckVisitor {
-                type Value = Hash;
-
-                fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                    formatter.write_str("an ASCII base58check string")
-                }
-
-                fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
-                where
-                    E: ::serde::de::Error,
-                {
-                    if let Ok(v_str) = std::str::from_utf8(v) {
-                        Hash::from_bs58_check(v_str).map_err(E::custom)
-                    } else {
-                        Err(E::invalid_value(::serde::de::Unexpected::Bytes(v), &self))
-                    }
-                }
-
-                fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
-                where
-                    E: ::serde::de::Error,
-                {
-                    Hash::from_bs58_check(v).map_err(E::custom)
-                }
-            }
-            d.deserialize_str(Base58CheckVisitor)
-        } else {
-            struct BytesVisitor;
-
-            impl<'de> ::serde::de::Visitor<'de> for BytesVisitor {
-                type Value = Hash;
-
-                fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                    formatter.write_str("a bytestring")
-                }
-
-                fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
-                where
-                    E: ::serde::de::Error,
-                {
-                    Ok(Hash::from_bytes(v.try_into().map_err(E::custom)?))
-                }
-            }
-
-            d.deserialize_bytes(BytesVisitor)
-        }
+        core_serialization::serde_str_or_bytes::deserialize_str_or_bytes(
+            d,
+            "an ASCII base58check string",
+            Hash::from_bs58_check,
+            "a bytestring",
+            |v| v.try_into().map(Hash::from_bytes),
+        )
     }
 }
 
