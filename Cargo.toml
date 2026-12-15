@@ -36,6 +36,7 @@ mockall_wrap = { path = "./mockall-wrap" }
 # Common dependencies
 transition = { git = "https://github.com/massalabs/transition.git", "rev" = "93fa3bf82f9f5ff421c78536879b7fd1b948ca75" }
 aes-gcm = "0.10"
+aws-lc-rs = "=1.19.0"
 bitvec = "1.0"
 blake3 = "=1.5"
 bs58 = "=0.5"
@@ -58,4 +59,5 @@ serial_test = "2.0"
 thiserror = "1.0"
 time = "0.3"
 tracing = "0.1"
+zeroize = { version = "1.7", features = ["derive"] }
 unsigned-varint = "0.8"

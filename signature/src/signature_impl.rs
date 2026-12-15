@@ -2,6 +2,11 @@
 
 use crate::error::CoreSignatureError;
 
+use aws_lc_rs::digest::{Context as DigestContext, SHA512};
+use aws_lc_rs::signature::{
+    KeyPair as _, PqdsaKeyPair, PqdsaSigningAlgorithm, PqdsaVerificationAlgorithm,
+    UnparsedPublicKey, ML_DSA_65, ML_DSA_65_SIGNING,
+};
 use ed25519_dalek::{Signer, Verifier};
 
 use core_hash::Hash;
@@ -12,26 +17,376 @@ use nom::{
     error::{ContextError, ParseError},
     IResult,
 };
-use rand::rngs::OsRng;
+use rand::{rngs::OsRng, RngCore};
 use serde::{
     de::{MapAccess, SeqAccess, Visitor},
     ser::SerializeStruct,
     Deserialize,
 };
 use std::str::FromStr;
-use std::{borrow::Cow, cmp::Ordering, hash::Hasher, ops::Bound::Included};
+use std::{borrow::Cow, cmp::Ordering, hash::Hasher, ops::Bound::Included, sync::Arc};
 use transition::Versioned;
+use zeroize::Zeroize;
+
+/// Size in bytes of the seed an ML-DSA key pair is derived from (FIPS 204 `xi`), whatever
+/// the parameter set
+const MLDSA_SEED_SIZE_BYTES: usize = 32;
+
+/// An ML-DSA parameter set (FIPS 204): its algorithms in aws-lc-rs and the sizes of its
+/// public keys and signatures. The secret of every parameter set is the 32-byte seed.
+struct MlDsaParams {
+    /// Name of the parameter set, for the messages
+    name: &'static str,
+    signing: &'static PqdsaSigningAlgorithm,
+    verification: &'static PqdsaVerificationAlgorithm,
+    /// Size in bytes of a public key
+    public_key_size: usize,
+    /// Size in bytes of a signature
+    signature_size: usize,
+}
+
+/// ML-DSA-65 (FIPS 204, NIST security category 3): the ML-DSA component of the keys of
+/// version 1
+const MLDSA_65: MlDsaParams = MlDsaParams {
+    name: "ML-DSA-65",
+    signing: &ML_DSA_65_SIGNING,
+    verification: &ML_DSA_65,
+    public_key_size: 1952,
+    signature_size: 3309,
+};
+
+/// ML-DSA key pair: the seed it is derived from and the key pair expanded from that seed with
+/// a parameter set. The ML-DSA component of a version 1 key pair.
+#[derive(Clone)]
+struct MlDsaKeyPair {
+    seed: [u8; MLDSA_SEED_SIZE_BYTES],
+    key: PqdsaKeyPair,
+}
+
+impl MlDsaKeyPair {
+    fn from_seed(
+        params: &MlDsaParams,
+        seed: [u8; MLDSA_SEED_SIZE_BYTES],
+    ) -> Result<Self, CoreSignatureError> {
+        let key = PqdsaKeyPair::from_seed(params.signing, &seed).map_err(|err| {
+            CoreSignatureError::ParsingError(format!("invalid {} seed: {}", params.name, err))
+        })?;
+        Ok(Self { seed, key })
+    }
+}
+
+impl Drop for MlDsaKeyPair {
+    fn drop(&mut self) {
+        self.seed.zeroize();
+    }
+}
+
+// ---- Version 1: composite ML-DSA-65 + Ed25519 ----
+//
+// RFC 10073, "Composite Module-Lattice-Based Digital Signature Algorithm (ML-DSA) for Use in
+// X.509 Public Key Infrastructure" (Standards Track, November 2026; it was
+// draft-ietf-lamps-pq-composite-sigs), instantiation `id-MLDSA65-Ed25519-SHA512` (OID
+// 1.3.6.1.5.5.7.6.48, Section 6):
+//
+// * message representative (Sections 2.2 and 3.2), with M the 32-byte hash version 0 signs
+//   and the application context `ctx` empty:
+//   `M' = Prefix || Label || len(ctx) || ctx || SHA-512(M)`, 32 + 30 + 1 + 0 + 64 = 127 bytes,
+//   Prefix = "CompositeAlgorithmSignatures2025", Label = "COMPSIG-MLDSA65-Ed25519-SHA512";
+// * the ML-DSA-65 component signs M' (pure ML-DSA, FIPS 204), the Ed25519 component signs M'
+//   (pure Ed25519, RFC 8032); a signature is valid only if both components verify (Section 3.3);
+// * public key = `mldsaPK || ed25519PK` (1952 + 32 bytes), signature = `mldsaSig || ed25519Sig`
+//   (3309 + 64 bytes), plain concatenation (Sections 4.1 and 4.3). On the wire, as every
+//   version: `version varint (1) || those bytes`.
+//
+// Deviations from RFC 10073:
+//
+// 1. The ML-DSA component signs and verifies with an EMPTY ML-DSA context, where Section 3.2
+//    passes the Label as `mldsa_ctx`. aws-lc-rs 1.19.0, the ML-DSA of the node, only does pure
+//    ML-DSA with an empty context (`PqdsaKeyPair::sign(msg, sig)`,
+//    `UnparsedPublicKey::verify(msg, sig)`; the `EVP_PKEY_CTX` hook that could set a context is
+//    crate-private), and an empty-context signature cannot be turned into one with a context
+//    (the context is hashed into the ML-DSA message representative). The domain separation
+//    stays in M', which starts with the Prefix and the Label. What it changes: the ML-DSA
+//    component, stripped from a composite signature, is a valid empty-context ML-DSA-65
+//    signature of M' under the component key, where RFC 10073 makes it valid only with the
+//    composite Label as context. It matters only if that component key also signs elsewhere
+//    with an empty context; here it never does (point 2): no key version signs with ML-DSA-65
+//    alone. Version 1 signatures are therefore not interoperable with RFC 10073 verifiers for
+//    their ML-DSA part; the Ed25519 part is.
+// 2. Private key: the wire secret stays `version (1) || 32 bytes` like version 0, instead of
+//    `mldsaSeed || ed25519SK` (Section 4.2). Both component secrets are derived from those 32
+//    bytes S (Section 3.1.1 allows a key generation that expands one seed):
+//    `mldsaSeed = SHA-512("massa/key-v1/ML-DSA-65 seed" || S)[0..32]` and
+//    `ed25519SK = SHA-512("massa/key-v1/Ed25519 secret" || S)[0..32]` (two labels of 27 ASCII
+//    bytes, which name the key version: another label gives other keys). The same 32 bytes
+//    used as a key of version 0, or directly as an ML-DSA-65 seed, thus give keys that are not
+//    the component keys: no component key is reused (Section 3.1, 9.3).
+
+/// Version 1: the fixed prefix of the message representative M' (RFC 10073, Section 2.2)
+const COMPOSITE_PREFIX: &[u8; 32] = b"CompositeAlgorithmSignatures2025";
+/// Version 1: the label of `id-MLDSA65-Ed25519-SHA512` (RFC 10073, Section 6)
+const COMPOSITE_LABEL: &[u8; 30] = b"COMPSIG-MLDSA65-Ed25519-SHA512";
+/// Version 1: the ML-DSA component, ML-DSA-65
+const COMPOSITE_MLDSA: &MlDsaParams = &MLDSA_65;
+/// Version 1: size of a composite public key, `mldsaPK || ed25519PK`
+const COMPOSITE_PUBLIC_KEY_SIZE: usize =
+    COMPOSITE_MLDSA.public_key_size + ed25519_dalek::PUBLIC_KEY_LENGTH;
+/// Version 1: size of a composite signature, `mldsaSig || ed25519Sig`
+const COMPOSITE_SIGNATURE_SIZE: usize =
+    COMPOSITE_MLDSA.signature_size + ed25519_dalek::SIGNATURE_LENGTH;
+/// Version 1: size of SHA-512, the pre-hash PH of `id-MLDSA65-Ed25519-SHA512`
+const COMPOSITE_PREHASH_SIZE: usize = 64;
+/// Version 1: label of the derivation of the ML-DSA-65 seed from the 32-byte secret
+const COMPOSITE_MLDSA_SEED_LABEL: &[u8; 27] = b"massa/key-v1/ML-DSA-65 seed";
+/// Version 1: label of the derivation of the Ed25519 secret key from the 32-byte secret
+const COMPOSITE_ED25519_SECRET_LABEL: &[u8; 27] = b"massa/key-v1/Ed25519 secret";
+
+/// Version 1: the message representative of RFC 10073 (Sections 2.2 and 3.2),
+/// `M' = Prefix || Label || len(ctx) || ctx || SHA-512(message)`. The keys sign with the empty
+/// `ctx`: `composite_message_representative(hash bytes, &[])`, 127 bytes.
+fn composite_message_representative(message: &[u8], ctx: &[u8]) -> Vec<u8> {
+    let ctx_len = u8::try_from(ctx.len()).expect("a composite context is at most 255 bytes");
+    let mut prehash = DigestContext::new(&SHA512);
+    prehash.update(message);
+    let prehash = prehash.finish();
+    let mut representative = Vec::with_capacity(
+        COMPOSITE_PREFIX.len() + COMPOSITE_LABEL.len() + 1 + ctx.len() + COMPOSITE_PREHASH_SIZE,
+    );
+    representative.extend_from_slice(COMPOSITE_PREFIX);
+    representative.extend_from_slice(COMPOSITE_LABEL);
+    representative.push(ctx_len);
+    representative.extend_from_slice(ctx);
+    representative.extend_from_slice(prehash.as_ref());
+    representative
+}
+
+/// Version 1: a component secret derived from the 32-byte secret, `SHA-512(label || secret)`
+/// truncated to 32 bytes
+fn composite_derive_secret(label: &[u8], secret: &[u8; MLDSA_SEED_SIZE_BYTES]) -> [u8; 32] {
+    let mut context = DigestContext::new(&SHA512);
+    context.update(label);
+    context.update(secret);
+    let digest = context.finish();
+    let mut derived = [0u8; 32];
+    derived.copy_from_slice(&digest.as_ref()[..32]);
+    derived
+}
+
+/// Version 1 key pair: the 32-byte secret, which is its serialized form, and the two component
+/// key pairs derived from it.
+#[derive(Clone)]
+struct CompositeKeyPair {
+    secret: [u8; MLDSA_SEED_SIZE_BYTES],
+    /// ML-DSA-65 key pair, expanded from its derived seed
+    mldsa: MlDsaKeyPair,
+    /// Ed25519 key pair of the derived secret key (zeroized on drop by ed25519-dalek)
+    ed25519: ed25519_dalek::SigningKey,
+}
+
+impl CompositeKeyPair {
+    /// The key pair of the 32-byte `secret`: component secrets derived from it
+    fn from_secret(secret: [u8; MLDSA_SEED_SIZE_BYTES]) -> Result<Self, CoreSignatureError> {
+        let mut mldsa_seed = composite_derive_secret(COMPOSITE_MLDSA_SEED_LABEL, &secret);
+        let mut ed25519_secret = composite_derive_secret(COMPOSITE_ED25519_SECRET_LABEL, &secret);
+        let key_pair = Self::from_components(secret, mldsa_seed, &ed25519_secret);
+        mldsa_seed.zeroize();
+        ed25519_secret.zeroize();
+        key_pair
+    }
+
+    /// The key pair of the given component secrets (RFC 10073 private key `mldsaSeed ||
+    /// ed25519SK`); `secret` is only what `to_bytes` writes.
+    fn from_components(
+        secret: [u8; MLDSA_SEED_SIZE_BYTES],
+        mldsa_seed: [u8; MLDSA_SEED_SIZE_BYTES],
+        ed25519_secret: &ed25519_dalek::SecretKey,
+    ) -> Result<Self, CoreSignatureError> {
+        Ok(Self {
+            secret,
+            mldsa: MlDsaKeyPair::from_seed(COMPOSITE_MLDSA, mldsa_seed)?,
+            ed25519: ed25519_dalek::SigningKey::from_bytes(ed25519_secret),
+        })
+    }
+
+    /// The composite public key, `mldsaPK || ed25519PK`
+    fn public_key(&self) -> CompositePublicKey {
+        let mldsa = self.mldsa.key.public_key().as_ref();
+        assert_eq!(
+            mldsa.len(),
+            COMPOSITE_MLDSA.public_key_size,
+            "an ML-DSA-65 public key is 1952 bytes long"
+        );
+        let ed25519 = self.ed25519.verifying_key();
+        let mut bytes = Vec::with_capacity(COMPOSITE_PUBLIC_KEY_SIZE);
+        bytes.extend_from_slice(mldsa);
+        bytes.extend_from_slice(ed25519.as_bytes());
+        CompositePublicKey {
+            bytes: Arc::from(bytes),
+            ed25519,
+        }
+    }
+
+    /// The composite signature of the message representative `representative`,
+    /// `mldsaSig || ed25519Sig` (RFC 10073, Section 3.2, step 4; empty ML-DSA context)
+    fn sign_representative(
+        &self,
+        representative: &[u8],
+    ) -> Result<CompositeSignatureBytes, CoreSignatureError> {
+        let mldsa_size = COMPOSITE_MLDSA.signature_size;
+        let mut signature = vec![0u8; COMPOSITE_SIGNATURE_SIZE];
+        let len = self
+            .mldsa
+            .key
+            .sign(representative, &mut signature[..mldsa_size])
+            .map_err(|_| {
+                CoreSignatureError::SignatureError(
+                    "ML-DSA-65+Ed25519 signing failed: ML-DSA-65 component".to_string(),
+                )
+            })?;
+        if len != mldsa_size {
+            return Err(CoreSignatureError::SignatureError(format!(
+                "ML-DSA-65+Ed25519: ML-DSA-65 component signature of unexpected size: {}",
+                len
+            )));
+        }
+        signature[mldsa_size..].copy_from_slice(&self.ed25519.sign(representative).to_bytes());
+        Ok(CompositeSignatureBytes(Arc::from(signature)))
+    }
+}
+
+impl Drop for CompositeKeyPair {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+    }
+}
+
+/// Version 1 public key: the composite public key bytes, `mldsaPK || ed25519PK`, and its Ed25519
+/// component decoded (once, when the key is read)
+#[derive(Clone, PartialEq, Eq)]
+struct CompositePublicKey {
+    bytes: Arc<[u8]>,
+    ed25519: ed25519_dalek::VerifyingKey,
+}
+
+impl CompositePublicKey {
+    /// Reads a composite public key from its first `COMPOSITE_PUBLIC_KEY_SIZE` bytes; the
+    /// Ed25519 component must be a valid point encoding
+    fn from_bytes(data: &[u8]) -> Result<Self, CoreSignatureError> {
+        if data.len() < COMPOSITE_PUBLIC_KEY_SIZE {
+            return Err(CoreSignatureError::ParsingError(
+                "public key byte array is of invalid size".to_string(),
+            ));
+        }
+        let bytes = &data[..COMPOSITE_PUBLIC_KEY_SIZE];
+        let ed25519 = ed25519_dalek::VerifyingKey::from_bytes(
+            bytes[COMPOSITE_MLDSA.public_key_size..]
+                .try_into()
+                .expect("32 bytes"),
+        )
+        .map_err(|err| {
+            CoreSignatureError::ParsingError(format!(
+                "invalid Ed25519 component of an ML-DSA-65+Ed25519 public key: {}",
+                err
+            ))
+        })?;
+        Ok(Self {
+            bytes: Arc::from(bytes),
+            ed25519,
+        })
+    }
+
+    /// Checks the composite signature `signature` of the message representative
+    /// `representative`: valid only if both components verify (RFC 10073, Section 3.3; empty
+    /// ML-DSA context). The Ed25519 check is the one of version 0 (RFC 8032, cofactorless).
+    fn verify_representative(
+        &self,
+        representative: &[u8],
+        signature: &CompositeSignatureBytes,
+    ) -> Result<(), CoreSignatureError> {
+        self.verify_mldsa_component(representative, signature)?;
+        self.ed25519
+            .verify(representative, &signature.ed25519_component())
+            .map_err(|err| {
+                CoreSignatureError::SignatureError(format!(
+                    "Signature verification failed: invalid Ed25519 component of an \
+                     ML-DSA-65+Ed25519 signature: {}",
+                    err
+                ))
+            })
+    }
+}
+
+impl CompositePublicKey {
+    /// Checks the ML-DSA-65 component of the composite signature `signature` of the message
+    /// representative `representative` (empty ML-DSA context). Half of the check: the Ed25519
+    /// component is checked by the caller, alone or in a batch (`verify_signature_batch`).
+    fn verify_mldsa_component(
+        &self,
+        representative: &[u8],
+        signature: &CompositeSignatureBytes,
+    ) -> Result<(), CoreSignatureError> {
+        UnparsedPublicKey::new(
+            COMPOSITE_MLDSA.verification,
+            &self.bytes[..COMPOSITE_MLDSA.public_key_size],
+        )
+        .verify(representative, signature.mldsa_component())
+        .map_err(|_| {
+            CoreSignatureError::SignatureError(
+                "Signature verification failed: invalid ML-DSA-65 component of an \
+                 ML-DSA-65+Ed25519 signature"
+                    .to_string(),
+            )
+        })
+    }
+}
+
+/// Bytes of a version 1 signature, `mldsaSig || ed25519Sig`. Shared and on the heap, so that
+/// a `Signature` of any version stays small and cheap to clone.
+#[derive(Clone, PartialEq, Eq)]
+struct CompositeSignatureBytes(Arc<[u8]>);
+
+impl CompositeSignatureBytes {
+    /// The ML-DSA-65 component, `mldsaSig`
+    fn mldsa_component(&self) -> &[u8] {
+        &self.0[..COMPOSITE_MLDSA.signature_size]
+    }
+
+    /// The Ed25519 component, `ed25519Sig`
+    fn ed25519_component(&self) -> ed25519_dalek::Signature {
+        ed25519_dalek::Signature::from_bytes(
+            self.0[COMPOSITE_MLDSA.signature_size..]
+                .try_into()
+                .expect("64 bytes"),
+        )
+    }
+}
+
+impl std::fmt::Debug for CompositeSignatureBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        // the bytes are not printed: they would take several kilobytes per signature
+        write!(f, "CompositeSignatureBytes({} bytes)", self.0.len())
+    }
+}
 
 #[allow(missing_docs)]
 /// versioned KeyPair used for signature and decryption
-#[transition::versioned(versions("0"))]
+///
+/// * version 0: Ed25519
+/// * version 1: ML-DSA-65 + Ed25519, composite (RFC 10073), hybrid post-quantum
+#[transition::versioned(versions("0", "1"))]
 #[derive(Clone)]
-pub struct KeyPair(ed25519_dalek::SigningKey);
+pub struct KeyPair {
+    #[transition::field(versions("0"))]
+    ed25519: ed25519_dalek::SigningKey,
+    #[transition::field(versions("1"))]
+    composite: CompositeKeyPair,
+}
 
 impl std::fmt::Display for KeyPair {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
             KeyPair::KeyPairV0(keypair) => keypair.fmt(f),
+            KeyPair::KeyPairV1(keypair) => keypair.fmt(f),
         }
     }
 }
@@ -84,6 +439,7 @@ impl KeyPair {
     pub fn get_version(&self) -> u64 {
         match self {
             KeyPair::KeyPairV0(keypair) => keypair.get_version(),
+            KeyPair::KeyPairV1(keypair) => keypair.get_version(),
         }
     }
 
@@ -102,6 +458,7 @@ impl KeyPair {
     pub fn generate(version: u64) -> Result<Self, CoreSignatureError> {
         match version {
             <KeyPair!["0"]>::VERSION => Ok(KeyPairVariant!["0"](<KeyPair!["0"]>::generate())),
+            <KeyPair!["1"]>::VERSION => Ok(KeyPairVariant!["1"](<KeyPair!["1"]>::generate())),
             _ => Err(CoreSignatureError::InvalidVersionError(format!(
                 "KeyPair version {} doesn't exist.",
                 version
@@ -123,6 +480,7 @@ impl KeyPair {
     pub fn sign(&self, hash: &Hash) -> Result<Signature, CoreSignatureError> {
         match self {
             KeyPair::KeyPairV0(keypair) => keypair.sign(hash).map(Signature::SignatureV0),
+            KeyPair::KeyPairV1(keypair) => keypair.sign(hash).map(Signature::SignatureV1),
         }
     }
 
@@ -130,6 +488,7 @@ impl KeyPair {
     pub fn get_ser_len(&self) -> usize {
         match self {
             KeyPair::KeyPairV0(keypair) => keypair.get_ser_len(),
+            KeyPair::KeyPairV1(keypair) => keypair.get_ser_len(),
         }
     }
 
@@ -144,6 +503,7 @@ impl KeyPair {
     pub fn to_bytes(&self) -> Vec<u8> {
         match self {
             KeyPair::KeyPairV0(keypair) => keypair.to_bytes(),
+            KeyPair::KeyPairV1(keypair) => keypair.to_bytes(),
         }
     }
 
@@ -158,6 +518,7 @@ impl KeyPair {
     pub fn get_public_key(&self) -> PublicKey {
         match self {
             KeyPair::KeyPairV0(keypair) => PublicKey::PublicKeyV0(keypair.get_public_key()),
+            KeyPair::KeyPairV1(keypair) => PublicKey::PublicKeyV1(keypair.get_public_key()),
         }
     }
 
@@ -180,6 +541,9 @@ impl KeyPair {
             <KeyPair!["0"]>::VERSION => {
                 Ok(KeyPairVariant!["0"](<KeyPair!["0"]>::from_bytes(rest)?))
             }
+            <KeyPair!["1"]>::VERSION => {
+                Ok(KeyPairVariant!["1"](<KeyPair!["1"]>::from_bytes(rest)?))
+            }
             _ => Err(CoreSignatureError::InvalidVersionError(format!(
                 "Unknown keypair version: {}",
                 version
@@ -188,7 +552,7 @@ impl KeyPair {
     }
 }
 
-#[transition::impl_version(versions("0"))]
+#[transition::impl_version(versions("0", "1"))]
 impl std::fmt::Display for KeyPair {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(
@@ -229,8 +593,82 @@ impl KeyPair {
         version_serializer
             .serialize(&Self::VERSION, &mut bytes)
             .unwrap();
-        bytes.extend_from_slice(&self.0.to_bytes());
+        bytes.extend_from_slice(&self.ed25519.to_bytes());
         bytes
+    }
+}
+
+#[transition::impl_version(versions("1"), structures("KeyPair"))]
+impl KeyPair {
+    /// Size of the serialized secret: the 32 bytes both component keys are derived from
+    pub const SECRET_KEY_BYTES_SIZE: usize = MLDSA_SEED_SIZE_BYTES;
+
+    /// Return the current version keypair
+    pub fn get_version(&self) -> u64 {
+        Self::VERSION
+    }
+
+    /// Return the total length after serialization
+    pub fn get_ser_len(&self) -> usize {
+        Self::VERSION_VARINT_SIZE_BYTES + Self::SECRET_KEY_BYTES_SIZE
+    }
+
+    /// Return the bytes representing the keypair: the version, then the 32-byte secret
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let version_serializer = U64VarIntSerializer::new();
+        let mut bytes: Vec<u8> =
+            Vec::with_capacity(Self::VERSION_VARINT_SIZE_BYTES + Self::SECRET_KEY_BYTES_SIZE);
+        version_serializer
+            .serialize(&Self::VERSION, &mut bytes)
+            .unwrap();
+        bytes.extend_from_slice(&self.composite.secret);
+        bytes
+    }
+}
+
+#[transition::impl_version(versions("1"), structures("KeyPair", "Signature", "PublicKey"))]
+impl KeyPair {
+    /// Returns the composite ML-DSA-65 + Ed25519 signature (RFC 10073, empty application
+    /// context, empty ML-DSA context) of the hash bytes: both components sign the message
+    /// representative `M'` of the hash.
+    pub fn sign(&self, hash: &Hash) -> Result<Signature, CoreSignatureError> {
+        let representative = composite_message_representative(hash.to_bytes(), &[]);
+        Ok(Signature {
+            composite: self.composite.sign_representative(&representative)?,
+        })
+    }
+
+    /// Get the public key of the keypair: the composite public key
+    pub fn get_public_key(&self) -> PublicKey {
+        PublicKey {
+            composite: self.composite.public_key(),
+        }
+    }
+
+    /// Generate a new `KeyPair` from a random 32-byte secret
+    pub fn generate() -> Self {
+        let mut secret = [0u8; MLDSA_SEED_SIZE_BYTES];
+        OsRng.fill_bytes(&mut secret);
+        KeyPair {
+            composite: CompositeKeyPair::from_secret(secret)
+                .expect("any 32-byte secret gives an ML-DSA-65+Ed25519 key pair"),
+        }
+    }
+
+    /// Convert a byte array of size `SECRET_KEY_BYTES_SIZE` (the secret) to a `KeyPair`.
+    ///
+    /// IMPORTANT: providing more bytes than needed does not result in an error.
+    pub fn from_bytes(data: &[u8]) -> Result<Self, CoreSignatureError> {
+        if data.len() < Self::SECRET_KEY_BYTES_SIZE {
+            return Err(CoreSignatureError::ParsingError(
+                "keypair byte array is of invalid size".to_string(),
+            ));
+        }
+        Ok(KeyPair {
+            composite: CompositeKeyPair::from_secret(
+                data[..Self::SECRET_KEY_BYTES_SIZE].try_into().unwrap(),
+            )?,
+        })
     }
 }
 
@@ -248,7 +686,9 @@ impl KeyPair {
     /// let signature = keypair.sign(&data).unwrap();
     /// ```
     pub fn sign(&self, hash: &Hash) -> Result<Signature, CoreSignatureError> {
-        Ok(Signature(self.0.sign(hash.to_bytes())))
+        Ok(Signature {
+            ed25519: self.ed25519.sign(hash.to_bytes()),
+        })
     }
 
     /// Get the public key of the keypair
@@ -260,7 +700,9 @@ impl KeyPair {
     /// let public_key = keypair.get_public_key();
     /// ```
     pub fn get_public_key(&self) -> PublicKey {
-        PublicKey(self.0.verifying_key())
+        PublicKey {
+            ed25519: self.ed25519.verifying_key(),
+        }
     }
 
     /// Generate a new `KeyPair`
@@ -277,7 +719,9 @@ impl KeyPair {
     /// ```
     pub fn generate() -> Self {
         let mut rng = OsRng;
-        KeyPair(ed25519_dalek::SigningKey::generate(&mut rng))
+        KeyPair {
+            ed25519: ed25519_dalek::SigningKey::generate(&mut rng),
+        }
     }
 
     /// Convert a byte array of size `SECRET_KEY_BYTES_SIZE` to a `KeyPair`.
@@ -298,9 +742,11 @@ impl KeyPair {
             ));
         }
 
-        Ok(KeyPair(ed25519_dalek::SigningKey::from_bytes(
-            &data[..Self::SECRET_KEY_BYTES_SIZE].try_into().unwrap(),
-        )))
+        Ok(KeyPair {
+            ed25519: ed25519_dalek::SigningKey::from_bytes(
+                &data[..Self::SECRET_KEY_BYTES_SIZE].try_into().unwrap(),
+            ),
+        })
     }
 }
 
@@ -443,15 +889,28 @@ impl<'de> ::serde::Deserialize<'de> for KeyPair {
 /// Public key used to check if a message was encoded
 /// by the corresponding `PublicKey`.
 /// Generated from the `KeyPair` using `SignatureEngine`
-#[transition::versioned(versions("0"))]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct PublicKey(ed25519_dalek::VerifyingKey);
+///
+/// * version 0: Ed25519
+/// * version 1: ML-DSA-65 + Ed25519, composite (RFC 10073), hybrid post-quantum
+#[transition::versioned(versions("0", "1"))]
+#[derive(Clone, PartialEq, Eq)]
+pub struct PublicKey {
+    #[transition::field(versions("0"))]
+    ed25519: ed25519_dalek::VerifyingKey,
+    #[transition::field(versions("1"))]
+    composite: CompositePublicKey,
+}
+
+/// A version 0 (Ed25519) public key is 32 bytes and can be copied. `PublicKey`, which can be
+/// of any version, cannot: a version 1 key is large and kept on the heap.
+impl Copy for PublicKeyV0 {}
 
 #[allow(clippy::derived_hash_with_manual_eq)]
 impl std::hash::Hash for PublicKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
         match self {
             PublicKey::PublicKeyV0(pubkey) => pubkey.hash(state),
+            PublicKey::PublicKeyV1(pubkey) => pubkey.hash(state),
         }
     }
 }
@@ -494,6 +953,7 @@ impl std::fmt::Display for PublicKey {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
             PublicKey::PublicKeyV0(pubkey) => pubkey.fmt(f),
+            PublicKey::PublicKeyV1(pubkey) => pubkey.fmt(f),
         }
     }
 }
@@ -541,6 +1001,14 @@ impl FromStr for PublicKey {
 }
 
 impl PublicKey {
+    /// Get the version of the given PublicKey
+    pub fn get_version(&self) -> u64 {
+        match self {
+            PublicKey::PublicKeyV0(_) => <PublicKey!["0"]>::VERSION,
+            PublicKey::PublicKeyV1(_) => <PublicKey!["1"]>::VERSION,
+        }
+    }
+
     /// Checks if the `Signature` associated with data bytes
     /// was produced with the `KeyPair` associated to given `PublicKey`
     pub fn verify_signature(
@@ -552,6 +1020,12 @@ impl PublicKey {
             (PublicKey::PublicKeyV0(pubkey), Signature::SignatureV0(signature)) => {
                 pubkey.verify_signature(hash, signature)
             }
+            (PublicKey::PublicKeyV1(pubkey), Signature::SignatureV1(signature)) => {
+                pubkey.verify_signature(hash, signature)
+            }
+            _ => Err(CoreSignatureError::SignatureError(
+                "Signature verification failed: the public key and the signature are of different versions".to_string(),
+            )),
         }
     }
 
@@ -568,6 +1042,7 @@ impl PublicKey {
     pub fn to_bytes(&self) -> Vec<u8> {
         match self {
             PublicKey::PublicKeyV0(pubkey) => pubkey.to_bytes(),
+            PublicKey::PublicKeyV1(pubkey) => pubkey.to_bytes(),
         }
     }
 
@@ -575,6 +1050,7 @@ impl PublicKey {
     pub fn get_ser_len(&self) -> usize {
         match self {
             PublicKey::PublicKeyV0(pubkey) => pubkey.get_ser_len(),
+            PublicKey::PublicKeyV1(pubkey) => pubkey.get_ser_len(),
         }
     }
 
@@ -598,6 +1074,9 @@ impl PublicKey {
             <PublicKey!["0"]>::VERSION => {
                 Ok(PublicKeyVariant!["0"](<PublicKey!["0"]>::from_bytes(rest)?))
             }
+            <PublicKey!["1"]>::VERSION => {
+                Ok(PublicKeyVariant!["1"](<PublicKey!["1"]>::from_bytes(rest)?))
+            }
             _ => Err(CoreSignatureError::InvalidVersionError(format!(
                 "Unknown PublicKey version: {}",
                 version
@@ -610,11 +1089,20 @@ impl PublicKey {
 #[allow(clippy::derived_hash_with_manual_eq)]
 impl std::hash::Hash for PublicKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.to_bytes().hash(state);
+        self.ed25519.to_bytes().hash(state);
     }
 }
 
-#[transition::impl_version(versions("0"))]
+#[transition::impl_version(versions("1"))]
+#[allow(clippy::derived_hash_with_manual_eq)]
+impl std::hash::Hash for PublicKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // the Ed25519 component is decoded from these bytes: they are the whole key
+        self.composite.bytes.hash(state);
+    }
+}
+
+#[transition::impl_version(versions("0", "1"))]
 impl PartialOrd for PublicKey {
     fn partial_cmp(&self, other: &PublicKey) -> Option<Ordering> {
         Some(self.cmp(other))
@@ -624,11 +1112,18 @@ impl PartialOrd for PublicKey {
 #[transition::impl_version(versions("0"))]
 impl Ord for PublicKey {
     fn cmp(&self, other: &PublicKey) -> Ordering {
-        self.0.to_bytes().cmp(&other.0.to_bytes())
+        self.ed25519.to_bytes().cmp(&other.ed25519.to_bytes())
     }
 }
 
-#[transition::impl_version(versions("0"))]
+#[transition::impl_version(versions("1"))]
+impl Ord for PublicKey {
+    fn cmp(&self, other: &PublicKey) -> Ordering {
+        self.composite.bytes.cmp(&other.composite.bytes)
+    }
+}
+
+#[transition::impl_version(versions("0", "1"))]
 impl std::fmt::Display for PublicKey {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(
@@ -640,7 +1135,7 @@ impl std::fmt::Display for PublicKey {
     }
 }
 
-#[transition::impl_version(versions("0"))]
+#[transition::impl_version(versions("0", "1"))]
 impl std::fmt::Debug for PublicKey {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "{}", self)
@@ -664,9 +1159,14 @@ impl PublicKey {
         hash: &Hash,
         signature: &Signature,
     ) -> Result<(), CoreSignatureError> {
-        self.0.verify(hash.to_bytes(), &signature.0).map_err(|err| {
-            CoreSignatureError::SignatureError(format!("Signature verification failed: {}", err))
-        })
+        self.ed25519
+            .verify(hash.to_bytes(), &signature.ed25519)
+            .map_err(|err| {
+                CoreSignatureError::SignatureError(format!(
+                    "Signature verification failed: {}",
+                    err
+                ))
+            })
     }
 
     /// Return the bytes representing the keypair (should be a reference in the future)
@@ -684,7 +1184,7 @@ impl PublicKey {
         version_serializer
             .serialize(&Self::VERSION, &mut bytes)
             .unwrap();
-        bytes.extend_from_slice(&self.0.to_bytes());
+        bytes.extend_from_slice(&self.ed25519.to_bytes());
         bytes
     }
 
@@ -710,8 +1210,54 @@ impl PublicKey {
         ed25519_dalek::VerifyingKey::from_bytes(
             &data[..Self::PUBLIC_KEY_SIZE_BYTES].try_into().unwrap(),
         )
-        .map(Self)
+        .map(|ed25519| Self { ed25519 })
         .map_err(|err| CoreSignatureError::ParsingError(err.to_string()))
+    }
+}
+
+#[transition::impl_version(versions("1"), structures("PublicKey", "Signature"))]
+impl PublicKey {
+    /// Size of a public key: the composite public key, `mldsaPK || ed25519PK`
+    pub const PUBLIC_KEY_SIZE_BYTES: usize = COMPOSITE_PUBLIC_KEY_SIZE;
+
+    /// Return the total length after serialization
+    pub fn get_ser_len(&self) -> usize {
+        Self::VERSION_VARINT_SIZE_BYTES + Self::PUBLIC_KEY_SIZE_BYTES
+    }
+
+    /// Checks that `signature` is the composite ML-DSA-65 + Ed25519 signature (RFC 10073, empty
+    /// application context, empty ML-DSA context) of the hash bytes under this public key:
+    /// both components must verify.
+    pub fn verify_signature(
+        &self,
+        hash: &Hash,
+        signature: &Signature,
+    ) -> Result<(), CoreSignatureError> {
+        let representative = composite_message_representative(hash.to_bytes(), &[]);
+        self.composite
+            .verify_representative(&representative, &signature.composite)
+    }
+
+    /// Return the bytes representing the public key: the version, then the composite key
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let version_serializer = U64VarIntSerializer::new();
+        let mut bytes: Vec<u8> =
+            Vec::with_capacity(Self::VERSION_VARINT_SIZE_BYTES + Self::PUBLIC_KEY_SIZE_BYTES);
+        version_serializer
+            .serialize(&Self::VERSION, &mut bytes)
+            .unwrap();
+        bytes.extend_from_slice(&self.composite.bytes);
+        bytes
+    }
+
+    /// Deserialize a `PublicKey` from bytes, without the version. The Ed25519 component must
+    /// be a valid point encoding, as a version 0 key.
+    ///
+    /// IMPORTANT: providing more bytes than needed does not result in an error.
+    pub fn from_bytes(data: &[u8]) -> Result<PublicKey, CoreSignatureError> {
+        Ok(PublicKey {
+            composite: CompositePublicKey::from_bytes(data)?,
+        })
     }
 }
 
@@ -827,9 +1373,17 @@ impl<'de> ::serde::Deserialize<'de> for PublicKey {
 
 #[allow(missing_docs)]
 /// Signature generated from a message and a `KeyPair`.
-#[transition::versioned(versions("0"))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Signature(ed25519_dalek::Signature);
+///
+/// * version 0: Ed25519
+/// * version 1: ML-DSA-65 + Ed25519, composite (RFC 10073), hybrid post-quantum
+#[transition::versioned(versions("0", "1"))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Signature {
+    #[transition::field(versions("0"))]
+    ed25519: ed25519_dalek::Signature,
+    #[transition::field(versions("1"))]
+    composite: CompositeSignatureBytes,
+}
 
 #[transition::impl_version(versions("0"), structures("Signature"))]
 impl Signature {
@@ -837,10 +1391,53 @@ impl Signature {
     pub const SIGNATURE_SIZE_BYTES: usize = ed25519_dalek::SIGNATURE_LENGTH;
 }
 
+#[transition::impl_version(versions("1"), structures("Signature"))]
+impl Signature {
+    /// Size of a signature: the composite signature, `mldsaSig || ed25519Sig`
+    pub const SIGNATURE_SIZE_BYTES: usize = COMPOSITE_SIGNATURE_SIZE;
+
+    /// Serialize a `Signature` using `bs58` encoding with checksum.
+    pub fn to_bs58_check(&self) -> String {
+        bs58::encode(self.to_bytes()).with_check().into_string()
+    }
+
+    /// Return the total length after serialization
+    pub fn get_ser_len(&self) -> usize {
+        Self::VERSION_VARINT_SIZE_BYTES + Self::SIGNATURE_SIZE_BYTES
+    }
+
+    /// Serialize a Signature into bytes: the version, then the composite signature
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let version_serializer = U64VarIntSerializer::new();
+        let mut bytes: Vec<u8> =
+            Vec::with_capacity(Self::VERSION_VARINT_SIZE_BYTES + Self::SIGNATURE_SIZE_BYTES);
+        version_serializer
+            .serialize(&Self::VERSION, &mut bytes)
+            .unwrap();
+        bytes.extend_from_slice(&self.composite.0);
+        bytes
+    }
+
+    /// Deserialize a Signature from bytes, without the version.
+    ///
+    /// IMPORTANT: providing more bytes than needed does not result in an error.
+    pub fn from_bytes(data: &[u8]) -> Result<Signature, CoreSignatureError> {
+        if data.len() < Self::SIGNATURE_SIZE_BYTES {
+            return Err(CoreSignatureError::ParsingError(
+                "signature byte array is of invalid size".to_string(),
+            ));
+        }
+        Ok(Signature {
+            composite: CompositeSignatureBytes(Arc::from(&data[..Self::SIGNATURE_SIZE_BYTES])),
+        })
+    }
+}
+
 impl std::fmt::Display for Signature {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
             Signature::SignatureV0(signature) => signature.fmt(f),
+            Signature::SignatureV1(signature) => signature.fmt(f),
         }
     }
 }
@@ -871,6 +1468,14 @@ impl FromStr for Signature {
 }
 
 impl Signature {
+    /// Get the version of the given Signature
+    pub fn get_version(&self) -> u64 {
+        match self {
+            Signature::SignatureV0(_) => <Signature!["0"]>::VERSION,
+            Signature::SignatureV1(_) => <Signature!["1"]>::VERSION,
+        }
+    }
+
     /// Serialize a `Signature` using `bs58` encoding with checksum.
     ///
     /// # Example
@@ -887,6 +1492,7 @@ impl Signature {
     pub fn to_bs58_check(&self) -> String {
         match self {
             Signature::SignatureV0(signature) => signature.to_bs58_check(),
+            Signature::SignatureV1(signature) => signature.to_bs58_check(),
         }
     }
 
@@ -921,6 +1527,7 @@ impl Signature {
     pub fn get_ser_len(&self) -> usize {
         match self {
             Signature::SignatureV0(signature) => signature.get_ser_len(),
+            Signature::SignatureV1(signature) => signature.get_ser_len(),
         }
     }
 
@@ -940,6 +1547,7 @@ impl Signature {
     pub fn to_bytes(&self) -> Vec<u8> {
         match self {
             Signature::SignatureV0(signature) => signature.to_bytes(),
+            Signature::SignatureV1(signature) => signature.to_bytes(),
         }
     }
 
@@ -966,6 +1574,9 @@ impl Signature {
             <Signature!["0"]>::VERSION => {
                 Ok(SignatureVariant!["0"](<Signature!["0"]>::from_bytes(rest)?))
             }
+            <Signature!["1"]>::VERSION => {
+                Ok(SignatureVariant!["1"](<Signature!["1"]>::from_bytes(rest)?))
+            }
             _ => Err(CoreSignatureError::InvalidVersionError(format!(
                 "Unknown signature version: {}",
                 version
@@ -974,7 +1585,7 @@ impl Signature {
     }
 }
 
-#[transition::impl_version(versions("0"))]
+#[transition::impl_version(versions("0", "1"))]
 impl std::fmt::Display for Signature {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "{}", self.to_bs58_check())
@@ -996,7 +1607,7 @@ impl Signature {
     ///
     /// let serialized: String = signature.to_bs58_check();
     /// ```
-    pub fn to_bs58_check(self) -> String {
+    pub fn to_bs58_check(&self) -> String {
         bs58::encode(self.to_bytes()).with_check().into_string()
     }
 
@@ -1018,14 +1629,14 @@ impl Signature {
     ///
     /// let serialized = signature.to_bytes();
     /// ```
-    pub fn to_bytes(self) -> Vec<u8> {
+    pub fn to_bytes(&self) -> Vec<u8> {
         let version_serializer = U64VarIntSerializer::new();
         let mut bytes: Vec<u8> =
             Vec::with_capacity(Self::VERSION_VARINT_SIZE_BYTES + Self::SIGNATURE_SIZE_BYTES);
         version_serializer
             .serialize(&Self::VERSION, &mut bytes)
             .unwrap();
-        bytes.extend_from_slice(&self.0.to_bytes());
+        bytes.extend_from_slice(&self.ed25519.to_bytes());
         bytes
     }
 
@@ -1051,9 +1662,11 @@ impl Signature {
                 "signature byte array is of invalid size".to_string(),
             ));
         }
-        Ok(Signature(ed25519_dalek::Signature::from_bytes(
-            &data[..Self::SIGNATURE_SIZE_BYTES].try_into().unwrap(),
-        )))
+        Ok(Signature {
+            ed25519: ed25519_dalek::Signature::from_bytes(
+                &data[..Self::SIGNATURE_SIZE_BYTES].try_into().unwrap(),
+            ),
+        })
     }
 
     /// Deserialize a `Signature` using `bs58` encoding with checksum.
@@ -1227,7 +1840,17 @@ impl Deserializer<Signature> for SignatureDeserializer {
     }
 }
 
-/// Verifies a batch of signatures
+/// Verifies a batch of signatures.
+///
+/// The Ed25519 signatures of the batch are verified together, as one batch: those of the
+/// version 0 entries and the Ed25519 components of the version 1 (ML-DSA-65+Ed25519) entries,
+/// whose ML-DSA-65 components are verified one by one.
+///
+/// The batch equation of ed25519-dalek draws its coefficients from the whole batch,
+/// deterministically: the same batch gets the same verdict on every machine, but a crafted
+/// signature (with a small-order component) can pass in one batch and fail alone or in
+/// another. A caller whose verdicts must agree between nodes builds the same batches on every
+/// node.
 pub fn verify_signature_batch(
     batch: &[(Hash, Signature, PublicKey)],
 ) -> Result<(), CoreSignatureError> {
@@ -1238,33 +1861,55 @@ pub fn verify_signature_batch(
 
     // normal verif is fastest for size 1 batches
     if batch.len() == 1 {
-        let (hash, signature, public_key) = batch[0];
-        return public_key.verify_signature(&hash, &signature);
+        let (hash, signature, public_key) = &batch[0];
+        return public_key.verify_signature(hash, signature);
     }
 
-    // otherwise, use batch verification
-    let mut hashes = Vec::with_capacity(batch.len());
+    // otherwise, use batch verification for the Ed25519 signatures: the message of a version 0
+    // entry is its hash, that of a version 1 entry its composite message representative
+    let mut messages: Vec<Cow<[u8]>> = Vec::with_capacity(batch.len());
     let mut signatures = Vec::with_capacity(batch.len());
     let mut public_keys = Vec::with_capacity(batch.len());
 
     for (hash, signature_, public_key_) in batch.iter() {
-        let (signature, public_key) = match (signature_, public_key_) {
-            (Signature::SignatureV0(s), PublicKey::PublicKeyV0(pk)) => (s.0, pk.0),
-        };
-
-        hashes.push(hash.to_bytes().as_slice());
-        signatures.push(signature);
-        public_keys.push(public_key);
+        match (signature_, public_key_) {
+            (Signature::SignatureV0(s), PublicKey::PublicKeyV0(pk)) => {
+                messages.push(Cow::Borrowed(hash.to_bytes().as_slice()));
+                signatures.push(s.ed25519);
+                public_keys.push(pk.ed25519);
+            }
+            (Signature::SignatureV1(s), PublicKey::PublicKeyV1(pk)) => {
+                let representative = composite_message_representative(hash.to_bytes(), &[]);
+                pk.composite
+                    .verify_mldsa_component(&representative, &s.composite)?;
+                messages.push(Cow::Owned(representative));
+                signatures.push(s.composite.ed25519_component());
+                public_keys.push(pk.composite.ed25519);
+            }
+            // a signature and a key of different versions: refused
+            _ => public_key_.verify_signature(hash, signature_)?,
+        }
     }
+    let hashes: Vec<&[u8]> = messages.iter().map(Cow::as_ref).collect();
 
-    ed25519_dalek::verify_batch(&hashes, signatures.as_slice(), public_keys.as_slice()).map_err(
-        |err| {
-            CoreSignatureError::SignatureError(format!(
-                "Batch signature verification failed: {}",
-                err
-            ))
-        },
-    )
+    match hashes.len() {
+        0 => Ok(()),
+        1 => public_keys[0]
+            .verify(hashes[0], &signatures[0])
+            .map_err(|err| {
+                CoreSignatureError::SignatureError(format!(
+                    "Signature verification failed: {}",
+                    err
+                ))
+            }),
+        _ => ed25519_dalek::verify_batch(&hashes, signatures.as_slice(), public_keys.as_slice())
+            .map_err(|err| {
+                CoreSignatureError::SignatureError(format!(
+                    "Batch signature verification failed: {}",
+                    err
+                ))
+            }),
+    }
 }
 
 #[cfg(test)]
@@ -1297,10 +1942,11 @@ mod tests {
         match (keypair, deserialized) {
             (KeyPair::KeyPairV0(keypair), KeyPair::KeyPairV0(deserialized)) => {
                 assert_eq!(
-                    keypair.0.to_keypair_bytes(),
-                    deserialized.0.to_keypair_bytes()
+                    keypair.ed25519.to_keypair_bytes(),
+                    deserialized.ed25519.to_keypair_bytes()
                 );
             }
+            _ => panic!("unexpected keypair version"),
         }
     }
 
@@ -1328,5 +1974,554 @@ mod tests {
         let deserialized =
             serde_json::from_str(&serialized).expect("could not deserialize signature key");
         assert_eq!(signature, deserialized);
+    }
+
+    fn to_hex(data: &[u8]) -> String {
+        data.iter().map(|b| format!("{:02x}", b)).collect()
+    }
+
+    fn from_hex(text: &str) -> Vec<u8> {
+        (0..text.len() / 2)
+            .map(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// The key pair of `version` whose serialized secret is `secret`
+    fn keypair_of(version: u8, secret: [u8; 32]) -> KeyPair {
+        let mut bytes = vec![version];
+        bytes.extend_from_slice(&secret);
+        KeyPair::from_bytes(&bytes).unwrap()
+    }
+
+    /// Signs and verifies with a version 1 key pair, and checks the serialized sizes: the
+    /// version byte, then the sizes of ML-DSA-65 + Ed25519.
+    #[test]
+    #[serial]
+    fn test_v1_sign_verify_and_sizes() {
+        // ML-DSA-65 + Ed25519: 1952 + 32 and 3309 + 64 bytes (RFC 10073, Appendix A)
+        let (version, public_key_size, signature_size) = (1u64, 1984, 3373);
+        let keypair = KeyPair::generate(version).unwrap();
+        assert_eq!(keypair.get_version(), version);
+        let hash = Hash::compute_from("Hello World!".as_bytes());
+        let signature = keypair.sign(&hash).unwrap();
+        let public_key = keypair.get_public_key();
+        assert!(public_key.verify_signature(&hash, &signature).is_ok());
+        assert_eq!(public_key.get_version(), version);
+        assert_eq!(signature.get_version(), version);
+
+        // the signature does not verify another message
+        let other_hash = Hash::compute_from("Hello World?".as_bytes());
+        assert!(public_key
+            .verify_signature(&other_hash, &signature)
+            .is_err());
+        // nor under another key
+        let other_public_key = KeyPair::generate(version).unwrap().get_public_key();
+        assert!(other_public_key
+            .verify_signature(&hash, &signature)
+            .is_err());
+
+        // serialized sizes: the version, then the sizes of the scheme
+        assert_eq!(keypair.to_bytes().len(), 1 + 32);
+        assert_eq!(keypair.get_ser_len(), 1 + 32);
+        assert_eq!(public_key.to_bytes().len(), 1 + public_key_size);
+        assert_eq!(public_key.get_ser_len(), 1 + public_key_size);
+        assert_eq!(signature.to_bytes().len(), 1 + signature_size);
+        assert_eq!(signature.get_ser_len(), 1 + signature_size);
+        assert_eq!(keypair.to_bytes()[0] as u64, version);
+        assert_eq!(public_key.to_bytes()[0] as u64, version);
+        assert_eq!(signature.to_bytes()[0] as u64, version);
+    }
+
+    #[test]
+    #[serial]
+    fn test_mldsa65_component_known_answer_key_generation() {
+        // FIPS 204 key generation is deterministic in the seed: any implementation must
+        // derive this public key. Seed and public key (its first and last 32 bytes) are
+        // from the Wycheproof vectors, `mldsa_65_sign_seed_test.json`, first group.
+        let keypair = MlDsaKeyPair::from_seed(COMPOSITE_MLDSA, [0x2a; 32]).unwrap();
+        let public_key = keypair.key.public_key().as_ref();
+        assert_eq!(public_key.len(), 1952);
+        assert_eq!(
+            to_hex(&public_key[..32]),
+            "f5408337d0fee65c28851226a5fa81b58464632c78e2a9bef70d330f2e3a5f74"
+        );
+        assert_eq!(
+            to_hex(&public_key[1952 - 32..]),
+            "f47c4f219d3a2cb0176bc2236455123c1c5da714ad29d580fb194f87173a18dc"
+        );
+    }
+
+    /// Round trips of a version 1 key pair, public key and signature: bytes, strings, serde,
+    /// deserializers with trailing data; truncated data is refused.
+    #[test]
+    #[serial]
+    fn test_v1_round_trips() {
+        let version = 1u64;
+        let keypair = KeyPair::generate(version).unwrap();
+        let public_key = keypair.get_public_key();
+        let hash = Hash::compute_from("Hello World!".as_bytes());
+        let signature = keypair.sign(&hash).unwrap();
+        let public_key_len = public_key.to_bytes().len() - 1;
+        let signature_len = signature.to_bytes().len() - 1;
+
+        // keypair: bytes, string, serde. The secret is 32 bytes, as short as a version 0 one.
+        let from_bytes = KeyPair::from_bytes(&keypair.to_bytes()).unwrap();
+        assert_eq!(from_bytes.get_public_key(), public_key);
+        let from_string = KeyPair::from_str(&keypair.to_string()).unwrap();
+        assert_eq!(from_string.get_public_key(), public_key);
+        assert_eq!(from_string.get_version(), version);
+        assert_eq!(
+            keypair.to_bytes().len(),
+            KeyPair::generate(0).unwrap().to_bytes().len()
+        );
+        let from_serde: KeyPair =
+            serde_json::from_str(&serde_json::to_string(&keypair).unwrap()).unwrap();
+        assert_eq!(from_serde.get_public_key(), public_key);
+        // a key pair rebuilt from the secret signs for the same public key
+        let other_signature = from_serde.sign(&hash).unwrap();
+        assert!(public_key.verify_signature(&hash, &other_signature).is_ok());
+
+        // public key: bytes, deserializer with trailing data, string, serde
+        assert_eq!(
+            PublicKey::from_bytes(&public_key.to_bytes()).unwrap(),
+            public_key
+        );
+        let mut buffer = public_key.to_bytes();
+        buffer.extend_from_slice(&[7, 7, 7]);
+        let (rest, deserialized) = PublicKeyDeserializer::new()
+            .deserialize::<DeserializeError>(&buffer)
+            .unwrap();
+        assert_eq!(rest, &[7, 7, 7]);
+        assert_eq!(deserialized, public_key);
+        assert_eq!(
+            PublicKey::from_str(&public_key.to_string()).unwrap(),
+            public_key
+        );
+        let from_serde: PublicKey =
+            serde_json::from_str(&serde_json::to_string(&public_key).unwrap()).unwrap();
+        assert_eq!(from_serde, public_key);
+
+        // signature: bytes, deserializer with trailing data, string, serde
+        assert_eq!(
+            Signature::from_bytes(&signature.to_bytes()).unwrap(),
+            signature
+        );
+        let mut buffer = signature.to_bytes();
+        buffer.extend_from_slice(&[7, 7, 7]);
+        let (rest, deserialized) = SignatureDeserializer::new()
+            .deserialize::<DeserializeError>(&buffer)
+            .unwrap();
+        assert_eq!(rest, &[7, 7, 7]);
+        assert_eq!(deserialized, signature);
+        assert_eq!(
+            Signature::from_str(&signature.to_string()).unwrap(),
+            signature
+        );
+        assert_eq!(
+            Signature::from_bs58_check(&signature.to_bs58_check()).unwrap(),
+            signature
+        );
+        let from_serde: Signature =
+            serde_json::from_str(&serde_json::to_string(&signature).unwrap()).unwrap();
+        assert_eq!(from_serde, signature);
+
+        // truncated data is refused
+        assert!(PublicKey::from_bytes(&public_key.to_bytes()[..public_key_len]).is_err());
+        assert!(Signature::from_bytes(&signature.to_bytes()[..signature_len]).is_err());
+        assert!(KeyPair::from_bytes(&keypair.to_bytes()[..32]).is_err());
+    }
+
+    #[test]
+    #[serial]
+    fn test_versions_do_not_mix() {
+        let hash = Hash::compute_from("Hello World!".as_bytes());
+        let keypairs: Vec<KeyPair> = (0..=1).map(|v| KeyPair::generate(v).unwrap()).collect();
+        let signatures: Vec<Signature> = keypairs.iter().map(|k| k.sign(&hash).unwrap()).collect();
+        for (key_version, keypair) in keypairs.iter().enumerate() {
+            for (signature_version, signature) in signatures.iter().enumerate() {
+                let verified = keypair.get_public_key().verify_signature(&hash, signature);
+                assert_eq!(
+                    verified.is_ok(),
+                    key_version == signature_version,
+                    "key version {key_version}, signature version {signature_version}"
+                );
+            }
+        }
+        assert_ne!(keypairs[0].get_public_key(), keypairs[1].get_public_key());
+
+        // public keys of different versions sort by version first
+        let mut keys = std::collections::BTreeSet::new();
+        keys.insert(keypairs[1].get_public_key());
+        keys.insert(keypairs[0].get_public_key());
+        let sorted: Vec<u64> = keys.iter().map(|key| key.get_version()).collect();
+        assert_eq!(sorted, vec![0, 1]);
+    }
+
+    #[test]
+    #[serial]
+    fn test_unknown_version_is_refused() {
+        for version in [2u8, 3, 4] {
+            assert!(KeyPair::generate(version as u64).is_err());
+            let mut bytes = vec![version];
+            bytes.extend_from_slice(&[0u8; 4000]);
+            assert!(KeyPair::from_bytes(&bytes).is_err());
+            assert!(PublicKey::from_bytes(&bytes).is_err());
+            assert!(Signature::from_bytes(&bytes).is_err());
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn test_batch_with_both_versions() {
+        let entry = |version: u64, message: &str| {
+            let keypair = KeyPair::generate(version).unwrap();
+            let hash = Hash::compute_from(message.as_bytes());
+            let signature = keypair.sign(&hash).unwrap();
+            (hash, signature, keypair.get_public_key())
+        };
+        let batch = vec![
+            entry(0, "a"),
+            entry(1, "b"),
+            entry(0, "c"),
+            entry(1, "d"),
+            entry(0, "e"),
+        ];
+        assert!(verify_signature_batch(&batch).is_ok());
+        // batches of one version, and of one entry
+        assert!(verify_signature_batch(&[entry(1, "f"), entry(1, "g")]).is_ok());
+        assert!(verify_signature_batch(&[entry(1, "h"), entry(0, "i")]).is_ok());
+        assert!(verify_signature_batch(&[entry(1, "j")]).is_ok());
+
+        // one wrong version 1 entry fails the batch
+        let mut wrong = batch.clone();
+        wrong[1].0 = Hash::compute_from("z".as_bytes());
+        assert!(verify_signature_batch(&wrong).is_err());
+        // one wrong version 0 entry fails the batch
+        let mut wrong = batch.clone();
+        wrong[2].0 = Hash::compute_from("z".as_bytes());
+        assert!(verify_signature_batch(&wrong).is_err());
+        // a version 1 entry with only one wrong component fails the batch: its ML-DSA-65
+        // component is checked alone, its Ed25519 component within the Ed25519 batch
+        let flip = |signature: &Signature, at: usize| {
+            let mut bytes = signature.to_bytes();
+            bytes[at] ^= 1;
+            Signature::from_bytes(&bytes).unwrap()
+        };
+        // the version varint is one byte; the Ed25519 component's `s` starts 32 bytes after it
+        let ed25519_s = 1 + COMPOSITE_MLDSA.signature_size + 32;
+        for at in [1 + 100, ed25519_s] {
+            let mut wrong = batch.clone();
+            wrong[3].1 = flip(&batch[3].1, at);
+            assert!(batch[3]
+                .2
+                .verify_signature(&batch[3].0, &wrong[3].1)
+                .is_err());
+            assert!(verify_signature_batch(&wrong).is_err());
+            // and alone in an Ed25519 batch with version 0 entries
+            let wrong = vec![
+                entry(0, "q"),
+                (batch[3].0, wrong[3].1.clone(), batch[3].2.clone()),
+            ];
+            assert!(verify_signature_batch(&wrong).is_err());
+        }
+        // a version 1 signature under a version 0 key, and the reverse, fail the batch
+        let mut wrong = batch.clone();
+        wrong[1].2 = batch[0].2.clone();
+        assert!(verify_signature_batch(&wrong).is_err());
+        let mut wrong = batch.clone();
+        wrong[0].2 = batch[1].2.clone();
+        assert!(verify_signature_batch(&wrong).is_err());
+        // a single wrong version 0 entry among version 1 entries fails the batch
+        let mut wrong = vec![entry(1, "k"), entry(0, "l"), entry(1, "m")];
+        wrong[1].0 = Hash::compute_from("z".as_bytes());
+        assert!(verify_signature_batch(&wrong).is_err());
+    }
+
+    #[test]
+    #[serial]
+    fn test_v1_rfc10073_test_vectors() {
+        // RFC 10073, Appendix E, test case id-MLDSA65-Ed25519-SHA512
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../test_vectors/rfc10073_mldsa65_ed25519.json"
+        ))
+        .unwrap();
+        let field = |name: &str| from_hex(vectors[name].as_str().unwrap());
+        let (message, ctx, pk, sk) = (field("m"), field("ctx"), field("pk"), field("sk"));
+        assert_eq!(message, b"The quick brown fox jumps over the lazy dog.");
+
+        // The RFC private key is `mldsaSeed || ed25519SK`: the key pair of these two component
+        // secrets has the RFC public key, `mldsaPK || ed25519PK`.
+        let keypair = CompositeKeyPair::from_components(
+            [0; 32],
+            sk[..32].try_into().unwrap(),
+            sk[32..].try_into().unwrap(),
+        )
+        .unwrap();
+        let public_key = keypair.public_key();
+        assert_eq!(public_key.bytes[..], pk[..]);
+        assert!(CompositePublicKey::from_bytes(&pk).unwrap() == public_key);
+
+        for (signature_field, ctx) in [("s", &[][..]), ("sWithContext", &ctx[..])] {
+            let rfc_signature = field(signature_field);
+            assert_eq!(rfc_signature.len(), COMPOSITE_SIGNATURE_SIZE);
+            let representative = composite_message_representative(&message, ctx);
+            assert_eq!(representative.len(), 32 + 30 + 1 + ctx.len() + 64);
+
+            // Ed25519 is deterministic: its component is the RFC's byte for byte, so M' (prefix,
+            // label, context, SHA-512 pre-hash) is the RFC's.
+            let ours = keypair.sign_representative(&representative).unwrap();
+            assert_eq!(
+                ours.0[3309..],
+                rfc_signature[3309..],
+                "Ed25519 component of {signature_field}"
+            );
+            let rfc_ed25519 =
+                ed25519_dalek::Signature::from_bytes(rfc_signature[3309..].try_into().unwrap());
+            assert!(public_key
+                .ed25519
+                .verify(&representative, &rfc_ed25519)
+                .is_ok());
+
+            // The RFC signs the ML-DSA component with the Label as ML-DSA context; here the
+            // context is empty (aws-lc-rs 1.19.0 has no other, deviation 1 at the top of this
+            // file): the RFC's ML-DSA component, hence its composite signature, does not verify.
+            assert!(UnparsedPublicKey::new(&ML_DSA_65, &pk[..1952])
+                .verify(&representative, &rfc_signature[..3309])
+                .is_err());
+            assert!(public_key
+                .verify_representative(
+                    &representative,
+                    &CompositeSignatureBytes(Arc::from(rfc_signature))
+                )
+                .is_err());
+            // ours verifies under the RFC key, both components
+            assert!(public_key
+                .verify_representative(&representative, &ours)
+                .is_ok());
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn test_v1_key_derivation() {
+        // the 32-byte secret gives ML-DSA-65 seed = SHA-512("massa/key-v1/ML-DSA-65 seed" ||
+        // secret)[..32] and Ed25519 secret = SHA-512("massa/key-v1/Ed25519 secret" ||
+        // secret)[..32]; the public key is the ML-DSA-65 key, then the Ed25519 key
+        let secret = [0x2au8; 32];
+        let keypair = keypair_of(1, secret);
+        assert_eq!(keypair.get_version(), 1);
+        assert_eq!(keypair.to_bytes()[1..], secret);
+        let public_key = keypair.get_public_key().to_bytes();
+        assert_eq!(public_key.len(), 1 + 1952 + 32);
+        let derived = |label: &[u8]| {
+            let mut data = label.to_vec();
+            data.extend_from_slice(&secret);
+            aws_lc_rs::digest::digest(&SHA512, &data).as_ref()[..32].to_vec()
+        };
+        let mldsa =
+            PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &derived(b"massa/key-v1/ML-DSA-65 seed"))
+                .unwrap();
+        assert_eq!(public_key[1..1 + 1952], *mldsa.public_key().as_ref());
+        let ed25519 = ed25519_dalek::SigningKey::from_bytes(
+            &derived(b"massa/key-v1/Ed25519 secret").try_into().unwrap(),
+        );
+        assert_eq!(public_key[1 + 1952..], ed25519.verifying_key().to_bytes());
+
+        // The same 32 bytes as a key of version 0, or directly as an ML-DSA-65 seed, give other
+        // keys: no component of the version 1 key is reused (RFC 10073, Sections 3.1 and 9.3).
+        let v0 = keypair_of(0, secret).get_public_key().to_bytes();
+        let mldsa_of_secret = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &secret).unwrap();
+        assert_ne!(v0[1..], public_key[1 + 1952..]);
+        assert_ne!(
+            *mldsa_of_secret.public_key().as_ref(),
+            public_key[1..1 + 1952]
+        );
+        // and a version 1 key from another secret differs in both components
+        let other = keypair_of(1, [0x2b; 32]).get_public_key().to_bytes();
+        assert_ne!(other[1..1 + 1952], public_key[1..1 + 1952]);
+        assert_ne!(other[1 + 1952..], public_key[1 + 1952..]);
+    }
+
+    #[test]
+    #[serial]
+    fn test_v1_both_components_must_verify() {
+        let keypair = KeyPair::generate(1).unwrap();
+        let public_key = keypair.get_public_key();
+        let hash = Hash::compute_from("Hello World!".as_bytes());
+        let other_hash = Hash::compute_from("Hello World?".as_bytes());
+        let signature = keypair.sign(&hash).unwrap();
+        let bytes = signature.to_bytes();
+        let verifies = |hash: &Hash, signature: &[u8]| {
+            public_key
+                .verify_signature(hash, &Signature::from_bytes(signature).unwrap())
+                .is_ok()
+        };
+        assert!(verifies(&hash, &bytes));
+
+        // one bit flipped in the ML-DSA-65 component (first, middle, last byte), or in the
+        // Ed25519 component (R, S, last byte)
+        for index in [1, 1 + 1654, 1 + 3308, 1 + 3309, 1 + 3309 + 32, 1 + 3372] {
+            let mut damaged = bytes.clone();
+            damaged[index] ^= 0x01;
+            assert!(!verifies(&hash, &damaged), "byte {index} damaged");
+        }
+
+        // the components of two valid signatures of different messages do not combine
+        let other = keypair.sign(&other_hash).unwrap().to_bytes();
+        for (mldsa_part, ed25519_part) in [(&bytes, &other), (&other, &bytes)] {
+            let mut mixed = mldsa_part[..1 + 3309].to_vec();
+            mixed.extend_from_slice(&ed25519_part[1 + 3309..]);
+            assert!(!verifies(&hash, &mixed));
+            assert!(!verifies(&other_hash, &mixed));
+        }
+
+        // a key that shares one component only does not verify
+        let key = public_key.to_bytes();
+        let other_key = KeyPair::generate(1).unwrap().get_public_key().to_bytes();
+        for (mldsa_part, ed25519_part) in [(&key, &other_key), (&other_key, &key)] {
+            let mut half = mldsa_part[..1 + 1952].to_vec();
+            half.extend_from_slice(&ed25519_part[1 + 1952..]);
+            assert!(PublicKey::from_bytes(&half)
+                .unwrap()
+                .verify_signature(&hash, &signature)
+                .is_err());
+        }
+
+        // Stripping: each component taken out on its own does not verify the hash, since it
+        // signed M', not the hash. The ML-DSA-65 component as a pure ML-DSA-65 signature under
+        // the component key (it is one of M', deviation 1 at the top of this file), the Ed25519
+        // component as a key and a signature of version 0.
+        let mldsa_key = UnparsedPublicKey::new(&ML_DSA_65, &key[1..1 + 1952]);
+        let representative = composite_message_representative(hash.to_bytes(), &[]);
+        assert!(mldsa_key
+            .verify(&representative, &bytes[1..1 + 3309])
+            .is_ok());
+        assert!(mldsa_key
+            .verify(hash.to_bytes(), &bytes[1..1 + 3309])
+            .is_err());
+        let mut v0_key = vec![0u8];
+        v0_key.extend_from_slice(&key[1 + 1952..]);
+        let mut v0_signature = vec![0u8];
+        v0_signature.extend_from_slice(&bytes[1 + 3309..]);
+        assert!(PublicKey::from_bytes(&v0_key)
+            .unwrap()
+            .verify_signature(&hash, &Signature::from_bytes(&v0_signature).unwrap())
+            .is_err());
+
+        // a version 0 signature padded to the length of a version 1 one and relabelled does
+        // not verify either
+        let v0 = KeyPair::generate(0).unwrap();
+        let mut relabelled = v0.sign(&hash).unwrap().to_bytes();
+        relabelled[0] = 1;
+        relabelled.resize(1 + 3373, 0);
+        assert!(!verifies(&hash, &relabelled));
+    }
+
+    #[test]
+    #[serial]
+    fn test_v1_public_key_with_an_invalid_ed25519_component_is_refused() {
+        let mut bytes = KeyPair::generate(1).unwrap().get_public_key().to_bytes();
+        // an encoding whose y coordinate is not on the curve
+        let invalid = (0u8..=255)
+            .map(|y| {
+                let mut encoding = [0u8; 32];
+                encoding[0] = y;
+                encoding
+            })
+            .find(|encoding| ed25519_dalek::VerifyingKey::from_bytes(encoding).is_err())
+            .expect("some small y is not on the curve");
+        bytes[1 + 1952..].copy_from_slice(&invalid);
+        assert!(PublicKey::from_bytes(&bytes).is_err());
+        assert!(PublicKeyDeserializer::new()
+            .deserialize::<DeserializeError>(&bytes)
+            .is_err());
+        // truncated by one byte
+        let bytes = KeyPair::generate(1).unwrap().get_public_key().to_bytes();
+        assert!(PublicKey::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+    }
+
+    /// The cross-check vectors: for each 32-byte secret, the version 1 public key that this
+    /// crate and an independent implementation (node:crypto, `test_vectors/sign_with_node.mjs`)
+    /// both derive, a signature made here and one made there, both verifying in both.
+    const KEY_V1_CROSS_CHECK: &str =
+        include_str!("../test_vectors/mldsa65_ed25519_cross_check.json");
+
+    #[test]
+    #[serial]
+    fn test_v1_cross_check_with_node_crypto() {
+        let vectors: serde_json::Value = serde_json::from_str(KEY_V1_CROSS_CHECK).unwrap();
+        let cases = vectors["cases"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let field = |name: &str| case[name].as_str().unwrap();
+            let keypair = keypair_of(1, from_hex(field("secret")).try_into().unwrap());
+            assert_eq!(keypair.to_string(), field("secretKey"));
+            let public_key = keypair.get_public_key();
+            assert_eq!(to_hex(&public_key.to_bytes()), field("publicKey"));
+            assert_eq!(public_key.to_string(), field("publicKeyString"));
+            let hash = Hash::compute_from(&from_hex(field("message")));
+            assert_eq!(to_hex(hash.to_bytes()), field("hash"));
+            assert_eq!(
+                to_hex(&composite_message_representative(hash.to_bytes(), &[])),
+                field("messageRepresentative")
+            );
+            for by in ["signatureRust", "signatureNode"] {
+                let signature = Signature::from_bytes(&from_hex(field(by))).unwrap();
+                assert_eq!(signature.get_version(), 1);
+                assert!(
+                    public_key.verify_signature(&hash, &signature).is_ok(),
+                    "{by} of {}",
+                    field("secret")
+                );
+                // not of another message
+                let other = Hash::compute_from(b"another message");
+                assert!(public_key.verify_signature(&other, &signature).is_err());
+            }
+        }
+    }
+
+    /// Writes the Rust part of the cross-check vectors, completed by
+    /// `test_vectors/sign_with_node.mjs` with its own signatures: `KEY_V1_VECTORS_OUT=<file>
+    /// cargo test -p core_signature write_key_v1_cross_check_vectors -- --ignored`.
+    #[test]
+    #[ignore]
+    fn write_key_v1_cross_check_vectors() {
+        let out = std::env::var("KEY_V1_VECTORS_OUT").expect("KEY_V1_VECTORS_OUT=<file>");
+        let cases: Vec<serde_json::Value> = [
+            // the messages are arbitrary bytes: these are the ones the vectors were signed with
+            ([0x2au8; 32], &b"key version 1 cross-check"[..]),
+            ([0x00u8; 32], &b""[..]),
+            (
+                core::array::from_fn(|i| i as u8),
+                &b"TransferFunds, sender DECC 7, 1 unit"[..],
+            ),
+        ]
+        .into_iter()
+        .map(|(secret, message)| {
+            let keypair = keypair_of(1, secret);
+            let public_key = keypair.get_public_key();
+            let hash = Hash::compute_from(message);
+            let signature = keypair.sign(&hash).unwrap();
+            serde_json::json!({
+                "secret": to_hex(&secret),
+                "secretKey": keypair.to_string(),
+                "publicKey": to_hex(&public_key.to_bytes()),
+                "publicKeyString": public_key.to_string(),
+                "message": to_hex(message),
+                "hash": to_hex(hash.to_bytes()),
+                "messageRepresentative":
+                    to_hex(&composite_message_representative(hash.to_bytes(), &[])),
+                "signatureRust": to_hex(&signature.to_bytes()),
+            })
+        })
+        .collect();
+        let vectors = serde_json::json!({
+            "about": "Key version 1 (ML-DSA-65 + Ed25519, RFC 10073 composite with an empty \
+                      ML-DSA context): public keys derived from 32-byte test secrets, and \
+                      signatures by core_signature (Rust) and by node:crypto (sign_with_node.mjs). \
+                      Test keys only.",
+            "cases": cases,
+        });
+        std::fs::write(&out, serde_json::to_string_pretty(&vectors).unwrap()).unwrap();
     }
 }
