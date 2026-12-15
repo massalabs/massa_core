@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: full
+  RUSTFLAGS: "--deny warnings"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sanity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.91.1 # keep in sync with rust-toolchain.toml
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  # Both configurations are needed: the U256 code is only built with `u256`, and the metrics
+  # registration of core_channel is only built without `test-exports`.
+  test:
+    name: test (${{ matrix.name }})
+    needs: sanity
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: default features
+            features: ""
+          - name: all features
+            features: "--all-features"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.91.1 # keep in sync with rust-toolchain.toml
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "test"
+          save-if: ${{ github.ref_name == 'main' }}
+      - run: cargo clippy --locked --workspace --all-targets ${{ matrix.features }}
+      - run: cargo test --locked --workspace ${{ matrix.features }}
