@@ -10,6 +10,7 @@ Generic libraries shared by the Massa, C-layer and P-layer blockchains.
 | `core_time` | `time` | `CoreTime`, unsigned milliseconds since the Unix epoch |
 | `core_primitives` | `primitives` | base models: `Slot`, `Amount`, `Address`, `BlockId`, `Operation`, `SecureShare`, `PreHashMap`, `ModelsError`... |
 | `core_cipher` | `cipher` | AES-GCM encryption with a PBKDF2-derived key |
+| `core_tls` | `tls` | rustls provider with the hybrid X25519 + ML-KEM-768 key exchange first |
 | `core_logging` | `logging` | `core_trace!` macro |
 | `core_channel` | `channel` | crossbeam channel with prometheus metrics |
 | `mockall_wrap` | `mockall-wrap` | test-only proc-macro sharing mockall expectations between clones |
