@@ -93,14 +93,13 @@ impl std::fmt::Display for PeerId {
 impl FromStr for PeerId {
     type Err = ModelsError;
 
-    /// An Ed25519 public key as such, or the `H...` form of a hashed id. The public key of
-    /// another version is no id: it gives one through [`PeerId::from_public_key`].
+    /// The `H...` form of a hashed id, or a public key of any version, which gives its id: peer
+    /// lists name nodes by their public key.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let Some(data) = s.strip_prefix(KEY_HASH_PREFIX) else {
-            return match PublicKey::from_str(s) {
-                Ok(PublicKey::PublicKeyV0(public_key)) => Ok(Self::Ed25519(public_key)),
-                _ => Err(ModelsError::PeerIdParseError),
-            };
+            return PublicKey::from_str(s)
+                .map(|public_key| Self::from_public_key(&public_key))
+                .map_err(|_| ModelsError::PeerIdParseError);
         };
         let bytes = bs58::decode(data)
             .with_check(None)
@@ -222,6 +221,18 @@ mod tests {
         assert_eq!(id.to_string(), public_key.to_string());
     }
 
+    /// Peer lists name nodes by their public key: a key of any version gives its id.
+    #[test]
+    fn a_public_key_gives_its_id() {
+        for version in [0, 1] {
+            let key = KeyPair::generate(version).unwrap().get_public_key();
+            assert_eq!(
+                PeerId::from_str(&key.to_string()).unwrap(),
+                PeerId::from_public_key(&key)
+            );
+        }
+    }
+
     #[test]
     fn malformed_ids_are_refused() {
         let key = KeyPair::generate(1).unwrap().get_public_key();
@@ -243,7 +254,6 @@ mod tests {
             hashed(&bytes[..32]),
             hashed(&[&bytes[..], &[0]].concat()),
             hashed(&[&[0][..], &bytes[1..]].concat()),
-            key.to_string(),
         ] {
             assert!(PeerId::from_str(&wrong).is_err(), "{wrong}");
         }
