@@ -1,0 +1,12 @@
+[package]
+name = "core_tls"
+version.workspace = true
+authors = ["Massa Labs <info@massa.net>"]
+edition.workspace = true
+
+[dependencies]
+rustls = { workspace = true }
+
+[dev-dependencies]
+rcgen = { workspace = true }
+reqwest = { workspace = true }

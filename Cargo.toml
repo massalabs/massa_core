@@ -9,6 +9,7 @@ members = [
   "serialization",
   "signature",
   "time",
+  "tls",
 ]
 resolver = "2"
 
@@ -31,6 +32,7 @@ core_primitives = { path = "./primitives" }
 core_serialization = { path = "./serialization" }
 core_signature = { path = "./signature" }
 core_time = { path = "./time" }
+core_tls = { path = "./tls" }
 mockall_wrap = { path = "./mockall-wrap" }
 
 # Common dependencies
@@ -49,7 +51,10 @@ paste = "1.0"
 pbkdf2 = { version = "=0.12", features = ["simple"] }
 prometheus = "0.14"
 rand = "0.8"
+rcgen = "0.11"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 rust_decimal = { version = "1.32", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
 ruint = { version = "=1.17.2", features = ["serde"] }
 serde = "1.0"
 serde_json = "1.0"
