@@ -3,6 +3,7 @@
 
 #![warn(missing_docs)]
 #![warn(unused_crate_dependencies)]
+pub mod base58;
 mod error;
 mod signature_impl;
 

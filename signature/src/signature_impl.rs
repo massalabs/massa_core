@@ -417,13 +417,9 @@ impl FromStr for KeyPair {
         match chars.next() {
             Some(prefix) if prefix == SECRET_PREFIX => {
                 let data = chars.collect::<String>();
-                let decoded_bs58_check =
-                    bs58::decode(data)
-                        .with_check(None)
-                        .into_vec()
-                        .map_err(|_| {
-                            CoreSignatureError::ParsingError(format!("bad secret key bs58: {}", s))
-                        })?;
+                let decoded_bs58_check = crate::base58::decode_check(&data).map_err(|_| {
+                    CoreSignatureError::ParsingError(format!("bad secret key bs58: {}", s))
+                })?;
                 KeyPair::from_bytes(&decoded_bs58_check)
             }
             _ => Err(CoreSignatureError::ParsingError(format!(
@@ -559,7 +555,7 @@ impl std::fmt::Display for KeyPair {
             f,
             "{}{}",
             SECRET_PREFIX,
-            bs58::encode(self.to_bytes()).with_check().into_string()
+            crate::base58::encode_check(&self.to_bytes())
         )
     }
 }
@@ -984,13 +980,9 @@ impl FromStr for PublicKey {
         match chars.next() {
             Some(prefix) if prefix == PUBLIC_PREFIX => {
                 let data = chars.collect::<String>();
-                let decoded_bs58_check =
-                    bs58::decode(data)
-                        .with_check(None)
-                        .into_vec()
-                        .map_err(|_| {
-                            CoreSignatureError::ParsingError("Bad public key bs58".to_owned())
-                        })?;
+                let decoded_bs58_check = crate::base58::decode_check(&data).map_err(|_| {
+                    CoreSignatureError::ParsingError("Bad public key bs58".to_owned())
+                })?;
                 PublicKey::from_bytes(&decoded_bs58_check)
             }
             _ => Err(CoreSignatureError::ParsingError(
@@ -1130,7 +1122,7 @@ impl std::fmt::Display for PublicKey {
             f,
             "{}{}",
             PUBLIC_PREFIX,
-            bs58::encode(self.to_bytes()).with_check().into_string()
+            crate::base58::encode_check(&self.to_bytes())
         )
     }
 }
@@ -1398,7 +1390,7 @@ impl Signature {
 
     /// Serialize a `Signature` using `bs58` encoding with checksum.
     pub fn to_bs58_check(&self) -> String {
-        bs58::encode(self.to_bytes()).with_check().into_string()
+        crate::base58::encode_check(&self.to_bytes())
     }
 
     /// Return the total length after serialization
@@ -1459,9 +1451,7 @@ impl FromStr for Signature {
     /// ```
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let data = s.chars().collect::<String>();
-        let decoded_bs58_check = bs58::decode(data)
-            .with_check(None)
-            .into_vec()
+        let decoded_bs58_check = crate::base58::decode_check(&data)
             .map_err(|_| CoreSignatureError::ParsingError(format!("bad signature bs58: {}", s)))?;
         Signature::from_bytes(&decoded_bs58_check)
     }
@@ -1511,9 +1501,7 @@ impl Signature {
     /// let deserialized: Signature = Signature::from_bs58_check(&serialized).unwrap();
     /// ```
     pub fn from_bs58_check(data: &str) -> Result<Signature, CoreSignatureError> {
-        bs58::decode(data)
-            .with_check(None)
-            .into_vec()
+        crate::base58::decode_check(data)
             .map_err(|err| {
                 CoreSignatureError::ParsingError(format!(
                     "signature bs58_check parsing error: {}",
@@ -1608,7 +1596,7 @@ impl Signature {
     /// let serialized: String = signature.to_bs58_check();
     /// ```
     pub fn to_bs58_check(&self) -> String {
-        bs58::encode(self.to_bytes()).with_check().into_string()
+        crate::base58::encode_check(&self.to_bytes())
     }
 
     /// Return the total length after serialization
@@ -1684,9 +1672,7 @@ impl Signature {
     /// let deserialized: Signature = Signature::from_bs58_check(&serialized).unwrap();
     /// ```
     pub fn from_bs58_check(data: &str) -> Result<Signature, CoreSignatureError> {
-        bs58::decode(data)
-            .with_check(None)
-            .into_vec()
+        crate::base58::decode_check(data)
             .map_err(|err| {
                 CoreSignatureError::ParsingError(format!(
                     "signature bs58_check parsing error: {}",
