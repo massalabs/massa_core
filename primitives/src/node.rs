@@ -28,7 +28,7 @@ impl std::fmt::Display for NodeId {
             f,
             "{}{}",
             NODEID_PREFIX,
-            bs58::encode(self.0.to_bytes()).with_check().into_string()
+            core_signature::base58::encode_check(&self.0.to_bytes())
         )
     }
 }
@@ -60,9 +60,7 @@ impl std::str::FromStr for NodeId {
         match chars.next() {
             Some(prefix) if prefix == NODEID_PREFIX => {
                 let data = chars.collect::<String>();
-                let decoded_bs58_check = bs58::decode(data)
-                    .with_check(None)
-                    .into_vec()
+                let decoded_bs58_check = core_signature::base58::decode_check(&data)
                     .map_err(|_| ModelsError::NodeIdParseError)?;
                 Ok(NodeId(PublicKey::from_bytes(&decoded_bs58_check)?))
             }
