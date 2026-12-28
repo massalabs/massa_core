@@ -10,5 +10,5 @@ mod signature_impl;
 pub use error::CoreSignatureError;
 pub use signature_impl::{
     verify_signature_batch, KeyPair, PublicKey, PublicKeyDeserializer, PublicKeyV0, Signature,
-    SignatureDeserializer,
+    SignatureDeserializer, PUBLIC_KEY_REGISTRY_REFERENCE_VERSION,
 };

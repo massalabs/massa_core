@@ -362,9 +362,15 @@ impl UserAddress {
 
 #[transition::impl_version(versions("0"), structures("UserAddress"))]
 impl UserAddress {
-    /// Computes address associated with given public key (of any version)
+    /// Computes address associated with given public key (of any version).
+    ///
+    /// A reference to a key of an on-chain public key registry gives the address of the key
+    /// it refers to: the reference holds the hash of the bytes of that key.
     pub fn from_public_key(public_key: &PublicKey) -> Self {
-        UserAddress(Hash::compute_from(&public_key.to_bytes()))
+        match public_key.registry_reference_hash() {
+            Some(hash) => UserAddress(hash),
+            None => UserAddress(Hash::compute_from(&public_key.to_bytes())),
+        }
     }
 }
 
@@ -684,6 +690,23 @@ mod test {
             Address::from_public_key(&public_key).to_string(),
             "AU1291A7JsTAmhX7o46QVWbBCntSnHrk6hhANk9UxpFZ2ckucgkJQ"
         );
+    }
+
+    /// A reference to a registered key has the address of the key it refers to, whatever the
+    /// version of that key.
+    #[test]
+    fn a_registry_reference_has_the_address_of_its_key() {
+        for version in [0, 1] {
+            let public_key = core_signature::KeyPair::generate(version)
+                .unwrap()
+                .get_public_key();
+            let reference = public_key.registry_reference();
+            assert!(reference.is_registry_reference());
+            assert_eq!(
+                Address::from_public_key(&reference),
+                Address::from_public_key(&public_key)
+            );
+        }
     }
 
     /// A version 1 key has an address too: a version 0 address, the hash of the versioned
