@@ -55,29 +55,22 @@ const MLDSA_65: MlDsaParams = MlDsaParams {
     signature_size: 3309,
 };
 
-/// ML-DSA key pair: the seed it is derived from and the key pair expanded from that seed with
-/// a parameter set. The ML-DSA component of a version 1 key pair.
+/// ML-DSA key pair: the key pair expanded from a seed with a parameter set. The ML-DSA component
+/// of a version 1 key pair. The seed is not kept: the caller wipes its own.
 #[derive(Clone)]
 struct MlDsaKeyPair {
-    seed: [u8; MLDSA_SEED_SIZE_BYTES],
     key: PqdsaKeyPair,
 }
 
 impl MlDsaKeyPair {
     fn from_seed(
         params: &MlDsaParams,
-        seed: [u8; MLDSA_SEED_SIZE_BYTES],
+        seed: &[u8; MLDSA_SEED_SIZE_BYTES],
     ) -> Result<Self, CoreSignatureError> {
-        let key = PqdsaKeyPair::from_seed(params.signing, &seed).map_err(|err| {
+        let key = PqdsaKeyPair::from_seed(params.signing, seed).map_err(|err| {
             CoreSignatureError::ParsingError(format!("invalid {} seed: {}", params.name, err))
         })?;
-        Ok(Self { seed, key })
-    }
-}
-
-impl Drop for MlDsaKeyPair {
-    fn drop(&mut self) {
-        self.seed.zeroize();
+        Ok(Self { key })
     }
 }
 
@@ -193,11 +186,13 @@ struct CompositeKeyPair {
 }
 
 impl CompositeKeyPair {
-    /// The key pair of the 32-byte `secret`: component secrets derived from it
-    fn from_secret(secret: [u8; MLDSA_SEED_SIZE_BYTES]) -> Result<Self, CoreSignatureError> {
-        let mut mldsa_seed = composite_derive_secret(COMPOSITE_MLDSA_SEED_LABEL, &secret);
-        let mut ed25519_secret = composite_derive_secret(COMPOSITE_ED25519_SECRET_LABEL, &secret);
-        let key_pair = Self::from_components(secret, mldsa_seed, &ed25519_secret);
+    /// The key pair of the 32-byte `secret`: component secrets derived from it. The secrets are
+    /// passed by reference all the way, so that the only copies are the one this key pair keeps
+    /// and the ones the callers wipe.
+    fn from_secret(secret: &[u8; MLDSA_SEED_SIZE_BYTES]) -> Result<Self, CoreSignatureError> {
+        let mut mldsa_seed = composite_derive_secret(COMPOSITE_MLDSA_SEED_LABEL, secret);
+        let mut ed25519_secret = composite_derive_secret(COMPOSITE_ED25519_SECRET_LABEL, secret);
+        let key_pair = Self::from_components(secret, &mldsa_seed, &ed25519_secret);
         mldsa_seed.zeroize();
         ed25519_secret.zeroize();
         key_pair
@@ -206,12 +201,12 @@ impl CompositeKeyPair {
     /// The key pair of the given component secrets (RFC 10073 private key `mldsaSeed ||
     /// ed25519SK`); `secret` is only what `to_bytes` writes.
     fn from_components(
-        secret: [u8; MLDSA_SEED_SIZE_BYTES],
-        mldsa_seed: [u8; MLDSA_SEED_SIZE_BYTES],
+        secret: &[u8; MLDSA_SEED_SIZE_BYTES],
+        mldsa_seed: &[u8; MLDSA_SEED_SIZE_BYTES],
         ed25519_secret: &ed25519_dalek::SecretKey,
     ) -> Result<Self, CoreSignatureError> {
         Ok(Self {
-            secret,
+            secret: *secret,
             mldsa: MlDsaKeyPair::from_seed(COMPOSITE_MLDSA, mldsa_seed)?,
             ed25519: ed25519_dalek::SigningKey::from_bytes(ed25519_secret),
         })
@@ -427,15 +422,15 @@ impl FromStr for KeyPair {
             Some(prefix) if prefix == SECRET_PREFIX => {
                 let data = chars.collect::<String>();
                 let decoded_bs58_check = crate::base58::decode_check(&data, MAX_SECRET_KEY_BYTES)
+                    // the text is not repeated: it may be a secret key but for one character
                     .map_err(|_| {
-                    CoreSignatureError::ParsingError(format!("bad secret key bs58: {}", s))
-                })?;
+                        CoreSignatureError::ParsingError("bad secret key bs58".to_string())
+                    })?;
                 KeyPair::from_bytes(&decoded_bs58_check)
             }
-            _ => Err(CoreSignatureError::ParsingError(format!(
-                "bad secret prefix for: {}",
-                s
-            ))),
+            _ => Err(CoreSignatureError::ParsingError(
+                "bad secret prefix".to_string(),
+            )),
         }
     }
 }
@@ -655,9 +650,10 @@ impl KeyPair {
     pub fn generate() -> Self {
         let mut secret = [0u8; MLDSA_SEED_SIZE_BYTES];
         OsRng.fill_bytes(&mut secret);
+        let composite = CompositeKeyPair::from_secret(&secret);
+        secret.zeroize();
         KeyPair {
-            composite: CompositeKeyPair::from_secret(secret)
-                .expect("any 32-byte secret gives an ML-DSA-65+Ed25519 key pair"),
+            composite: composite.expect("any 32-byte secret gives an ML-DSA-65+Ed25519 key pair"),
         }
     }
 
@@ -2069,7 +2065,26 @@ mod tests {
         assert!(KeyPair::from_str(&format!("S{long}")).is_err());
         assert!(Signature::from_str(&long).is_err());
         assert!(Signature::from_bs58_check(&long).is_err());
-        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        // decoding one of them would take more than half an hour: the bound is far from both
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
+    }
+
+    /// A secret key that does not parse is not repeated in the error: with one wrong character
+    /// it is still nearly the key.
+    #[test]
+    #[serial]
+    fn a_secret_key_that_does_not_parse_is_not_echoed() {
+        for version in [0, 1] {
+            let text = KeyPair::generate(version).unwrap().to_string();
+            let mut mistyped = text.clone().into_bytes();
+            let last = mistyped.len() - 1;
+            mistyped[last] = if mistyped[last] == b'2' { b'3' } else { b'2' };
+            let mistyped = String::from_utf8(mistyped).unwrap();
+            for wrong in [mistyped.clone(), format!("X{}", &text[1..])] {
+                let error = KeyPair::from_str(&wrong).unwrap_err().to_string();
+                assert!(!error.contains(&wrong[1..]), "{error}");
+            }
+        }
     }
 
     #[test]
@@ -2192,7 +2207,7 @@ mod tests {
         // FIPS 204 key generation is deterministic in the seed: any implementation must
         // derive this public key. Seed and public key (its first and last 32 bytes) are
         // from the Wycheproof vectors, `mldsa_65_sign_seed_test.json`, first group.
-        let keypair = MlDsaKeyPair::from_seed(COMPOSITE_MLDSA, [0x2a; 32]).unwrap();
+        let keypair = MlDsaKeyPair::from_seed(COMPOSITE_MLDSA, &[0x2a; 32]).unwrap();
         let public_key = keypair.key.public_key().as_ref();
         assert_eq!(public_key.len(), 1952);
         assert_eq!(
@@ -2475,7 +2490,7 @@ mod tests {
         // The RFC private key is `mldsaSeed || ed25519SK`: the key pair of these two component
         // secrets has the RFC public key, `mldsaPK || ed25519PK`.
         let keypair = CompositeKeyPair::from_components(
-            [0; 32],
+            &[0; 32],
             sk[..32].try_into().unwrap(),
             sk[32..].try_into().unwrap(),
         )

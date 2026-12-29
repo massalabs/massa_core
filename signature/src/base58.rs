@@ -252,20 +252,31 @@ mod tests {
         }
     }
 
+    /// Compared with `bs58` on the same machine, at the same moment, so that the load of the
+    /// machine does not decide: this is about 60 times faster in release, 10 here is far from
+    /// both.
     #[test]
-    fn a_long_signature_is_fast() {
+    fn a_long_signature_is_faster_than_with_bs58() {
         let payload = vec![0xa5u8; 3374];
         let text = encode_check(&payload);
-        let started = std::time::Instant::now();
-        for _ in 0..20 {
-            assert_eq!(decode_check(&text, 3374).unwrap().len(), 3374);
-        }
-        let per_decode = started.elapsed() / 20;
-        // bs58 needs milliseconds; this takes tens of microseconds in release. Loose bound for
-        // debug builds.
+        let time = |decode: &dyn Fn() -> usize| {
+            let started = std::time::Instant::now();
+            for _ in 0..10 {
+                assert_eq!(decode(), 3374);
+            }
+            started.elapsed()
+        };
+        let reference = time(&|| {
+            bs58::decode(&text)
+                .with_check(None)
+                .into_vec()
+                .unwrap()
+                .len()
+        });
+        let ours = time(&|| decode_check(&text, 3374).unwrap().len());
         assert!(
-            per_decode < std::time::Duration::from_millis(20),
-            "{per_decode:?} per decode"
+            ours * 10 < reference,
+            "{ours:?} against {reference:?} with bs58"
         );
     }
 }
