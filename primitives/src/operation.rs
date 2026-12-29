@@ -154,10 +154,9 @@ impl FromStr for OperationId {
         match chars.next() {
             Some(prefix) if prefix == OPERATIONID_PREFIX => {
                 let data = chars.collect::<String>();
-                let decoded_bs58_check = bs58::decode(data)
-                    .with_check(None)
-                    .into_vec()
-                    .map_err(|_| ModelsError::OperationIdParseError)?;
+                let decoded_bs58_check =
+                    core_hash::decode_bs58_check(&data, core_hash::MAX_ID_BYTES)
+                        .map_err(|_| ModelsError::OperationIdParseError)?;
                 let operation_id_deserializer = OperationIdDeserializer::new();
                 let (rest, op_id) = operation_id_deserializer
                     .deserialize::<DeserializeError>(&decoded_bs58_check[..])
@@ -181,10 +180,9 @@ impl FromStr for OperationId {
         match chars.next() {
             Some(prefix) if prefix == OPERATIONID_PREFIX => {
                 let data = chars.collect::<String>();
-                let decoded_bs58_check = bs58::decode(data)
-                    .with_check(None)
-                    .into_vec()
-                    .map_err(|_| ModelsError::OperationIdParseError)?;
+                let decoded_bs58_check =
+                    core_hash::decode_bs58_check(&data, core_hash::MAX_ID_BYTES)
+                        .map_err(|_| ModelsError::OperationIdParseError)?;
                 let operation_id_deserializer = OperationIdDeserializer::new();
                 let (rest, op_id) = operation_id_deserializer
                     .deserialize::<DeserializeError>(&decoded_bs58_check[..])

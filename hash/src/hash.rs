@@ -156,9 +156,7 @@ impl Hash {
     /// let deserialized: Hash = Hash::from_bs58_check(&serialized).unwrap();
     /// ```
     pub fn from_bs58_check(data: &str) -> Result<Hash, CoreHashError> {
-        let decoded_bs58_check = bs58::decode(data)
-            .with_check(None)
-            .into_vec()
+        let decoded_bs58_check = crate::decode_bs58_check(data, crate::MAX_ID_BYTES)
             .map_err(|err| CoreHashError::ParsingError(format!("{}", err)))?;
         Ok(Hash::from_bytes(
             &decoded_bs58_check

@@ -136,6 +136,15 @@ const COMPOSITE_SIGNATURE_SIZE: usize =
     COMPOSITE_MLDSA.signature_size + ed25519_dalek::SIGNATURE_LENGTH;
 /// Version 1: size of SHA-512, the pre-hash PH of `id-MLDSA65-Ed25519-SHA512`
 const COMPOSITE_PREHASH_SIZE: usize = 64;
+
+/// Longest payload of the text of a key pair, over the versions: its version, then a seed
+const MAX_SECRET_KEY_BYTES: usize = 64;
+/// Longest payload of the text of a public key, over the versions: its version, then the key of
+/// version 1 (ML-DSA-65 + Ed25519)
+pub const MAX_PUBLIC_KEY_BYTES: usize = 1 + COMPOSITE_PUBLIC_KEY_SIZE;
+/// Longest payload of the text of a signature, over the versions: its version, then the signature
+/// of version 1
+pub const MAX_SIGNATURE_BYTES: usize = 1 + COMPOSITE_SIGNATURE_SIZE;
 /// Version 1: label of the derivation of the ML-DSA-65 seed from the 32-byte secret
 const COMPOSITE_MLDSA_SEED_LABEL: &[u8; 27] = b"massa/key-v1/ML-DSA-65 seed";
 /// Version 1: label of the derivation of the Ed25519 secret key from the 32-byte secret
@@ -417,7 +426,8 @@ impl FromStr for KeyPair {
         match chars.next() {
             Some(prefix) if prefix == SECRET_PREFIX => {
                 let data = chars.collect::<String>();
-                let decoded_bs58_check = crate::base58::decode_check(&data).map_err(|_| {
+                let decoded_bs58_check = crate::base58::decode_check(&data, MAX_SECRET_KEY_BYTES)
+                    .map_err(|_| {
                     CoreSignatureError::ParsingError(format!("bad secret key bs58: {}", s))
                 })?;
                 KeyPair::from_bytes(&decoded_bs58_check)
@@ -980,7 +990,8 @@ impl FromStr for PublicKey {
         match chars.next() {
             Some(prefix) if prefix == PUBLIC_PREFIX => {
                 let data = chars.collect::<String>();
-                let decoded_bs58_check = crate::base58::decode_check(&data).map_err(|_| {
+                let decoded_bs58_check = crate::base58::decode_check(&data, MAX_PUBLIC_KEY_BYTES)
+                    .map_err(|_| {
                     CoreSignatureError::ParsingError("Bad public key bs58".to_owned())
                 })?;
                 PublicKey::from_bytes(&decoded_bs58_check)
@@ -1451,8 +1462,8 @@ impl FromStr for Signature {
     /// ```
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let data = s.chars().collect::<String>();
-        let decoded_bs58_check = crate::base58::decode_check(&data)
-            .map_err(|_| CoreSignatureError::ParsingError(format!("bad signature bs58: {}", s)))?;
+        let decoded_bs58_check = crate::base58::decode_check(&data, MAX_SIGNATURE_BYTES)
+            .map_err(|_| CoreSignatureError::ParsingError("bad signature bs58".to_owned()))?;
         Signature::from_bytes(&decoded_bs58_check)
     }
 }
@@ -1501,7 +1512,7 @@ impl Signature {
     /// let deserialized: Signature = Signature::from_bs58_check(&serialized).unwrap();
     /// ```
     pub fn from_bs58_check(data: &str) -> Result<Signature, CoreSignatureError> {
-        crate::base58::decode_check(data)
+        crate::base58::decode_check(data, MAX_SIGNATURE_BYTES)
             .map_err(|err| {
                 CoreSignatureError::ParsingError(format!(
                     "signature bs58_check parsing error: {}",
@@ -1672,7 +1683,7 @@ impl Signature {
     /// let deserialized: Signature = Signature::from_bs58_check(&serialized).unwrap();
     /// ```
     pub fn from_bs58_check(data: &str) -> Result<Signature, CoreSignatureError> {
-        crate::base58::decode_check(data)
+        crate::base58::decode_check(data, MAX_SIGNATURE_BYTES)
             .map_err(|err| {
                 CoreSignatureError::ParsingError(format!(
                     "signature bs58_check parsing error: {}",
@@ -1903,6 +1914,35 @@ mod tests {
     use super::*;
     use core_hash::Hash;
     use serial_test::serial;
+
+    /// The texts of the longest key and signature are read, and one no version can have is
+    /// refused before it is decoded: decoding takes a time that grows with the square of the
+    /// length.
+    #[test]
+    #[serial]
+    fn a_text_longer_than_any_key_or_signature_is_refused_at_once() {
+        let keypair = KeyPair::generate(1).unwrap();
+        let public_key = keypair.get_public_key();
+        let signature = keypair.sign(&Hash::compute_from(b"message")).unwrap();
+        assert_eq!(public_key.to_bytes().len(), MAX_PUBLIC_KEY_BYTES);
+        assert_eq!(signature.to_bytes().len(), MAX_SIGNATURE_BYTES);
+        assert_eq!(
+            PublicKey::from_str(&public_key.to_string()).unwrap(),
+            public_key
+        );
+        assert_eq!(
+            Signature::from_str(&signature.to_string()).unwrap(),
+            signature
+        );
+
+        let long = "2".repeat(4 << 20);
+        let started = std::time::Instant::now();
+        assert!(PublicKey::from_str(&format!("P{long}")).is_err());
+        assert!(KeyPair::from_str(&format!("S{long}")).is_err());
+        assert!(Signature::from_str(&long).is_err());
+        assert!(Signature::from_bs58_check(&long).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
 
     #[test]
     #[serial]
