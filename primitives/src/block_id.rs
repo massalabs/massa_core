@@ -130,10 +130,9 @@ impl FromStr for BlockId {
         match chars.next() {
             Some(prefix) if prefix == BLOCKID_PREFIX => {
                 let data = chars.collect::<String>();
-                let decoded_bs58_check = bs58::decode(data)
-                    .with_check(None)
-                    .into_vec()
-                    .map_err(|_| ModelsError::BlockIdParseError)?;
+                let decoded_bs58_check =
+                    core_hash::decode_bs58_check(&data, core_hash::MAX_ID_BYTES)
+                        .map_err(|_| ModelsError::BlockIdParseError)?;
                 let block_id_deserializer = BlockIdDeserializer::new();
                 let (rest, block_id) = block_id_deserializer
                     .deserialize::<DeserializeError>(&decoded_bs58_check[..])
@@ -157,10 +156,9 @@ impl FromStr for BlockId {
         match chars.next() {
             Some(prefix) if prefix == BLOCKID_PREFIX => {
                 let data = chars.collect::<String>();
-                let decoded_bs58_check = bs58::decode(data)
-                    .with_check(None)
-                    .into_vec()
-                    .map_err(|_| ModelsError::BlockIdParseError)?;
+                let decoded_bs58_check =
+                    core_hash::decode_bs58_check(&data, core_hash::MAX_ID_BYTES)
+                        .map_err(|_| ModelsError::BlockIdParseError)?;
                 let block_id_deserializer = BlockIdDeserializer::new();
                 let (rest, block_id) = block_id_deserializer
                     .deserialize::<DeserializeError>(&decoded_bs58_check[..])

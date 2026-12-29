@@ -282,12 +282,13 @@ impl UserAddress {
     }
 
     fn from_str_without_prefixed_type(s: &str) -> Result<Self, ModelsError> {
-        let decoded_bs58_check = bs58::decode(s).with_check(None).into_vec().map_err(|err| {
-            ModelsError::AddressParseError(format!(
-                "in UserAddress from_str_without_prefixed_type: {}",
-                err
-            ))
-        })?;
+        let decoded_bs58_check =
+            core_hash::decode_bs58_check(s, core_hash::MAX_ID_BYTES).map_err(|err| {
+                ModelsError::AddressParseError(format!(
+                    "in UserAddress from_str_without_prefixed_type: {}",
+                    err
+                ))
+            })?;
         let u64_deserializer = U64VarIntDeserializer::new(Included(0), Included(u64::MAX));
         let (rest, version) = u64_deserializer
             .deserialize::<DeserializeError>(&decoded_bs58_check[..])
@@ -373,12 +374,13 @@ impl UserAddress {}
 
 impl SCAddress {
     fn from_str_without_prefixed_type(s: &str) -> Result<Self, ModelsError> {
-        let decoded_bs58_check = bs58::decode(s).with_check(None).into_vec().map_err(|err| {
-            ModelsError::AddressParseError(format!(
-                "in SCAddress from_str_without_prefixed_type: {}",
-                err
-            ))
-        })?;
+        let decoded_bs58_check =
+            core_hash::decode_bs58_check(s, core_hash::MAX_ID_BYTES).map_err(|err| {
+                ModelsError::AddressParseError(format!(
+                    "in SCAddress from_str_without_prefixed_type: {}",
+                    err
+                ))
+            })?;
         let u64_deserializer = U64VarIntDeserializer::new(Included(0), Included(u64::MAX));
         let (rest, version) = u64_deserializer
             .deserialize::<DeserializeError>(&decoded_bs58_check[..])
