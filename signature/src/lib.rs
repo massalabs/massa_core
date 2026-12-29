@@ -9,5 +9,5 @@ mod signature_impl;
 pub use error::CoreSignatureError;
 pub use signature_impl::{
     verify_signature_batch, KeyPair, PublicKey, PublicKeyDeserializer, PublicKeyV0, Signature,
-    SignatureDeserializer,
+    SignatureDeserializer, MAX_PUBLIC_KEY_BYTES, MAX_SIGNATURE_BYTES,
 };
