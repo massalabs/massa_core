@@ -101,9 +101,7 @@ impl FromStr for PeerId {
                 .map(|public_key| Self::from_public_key(&public_key))
                 .map_err(|_| ModelsError::PeerIdParseError);
         };
-        let bytes = bs58::decode(data)
-            .with_check(None)
-            .into_vec()
+        let bytes = core_hash::decode_bs58_check(data, core_hash::MAX_ID_BYTES)
             .map_err(|_| ModelsError::PeerIdParseError)?;
         match &bytes[..] {
             [version @ 1..=127, hash @ ..] => Ok(Self::KeyHash {
