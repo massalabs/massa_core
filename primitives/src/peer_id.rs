@@ -47,9 +47,11 @@ impl PeerId {
     pub fn from_public_key(public_key: &PublicKey) -> Self {
         match public_key {
             PublicKey::PublicKeyV0(public_key) => Self::Ed25519(*public_key),
-            other => Self::KeyHash {
-                version: u8::try_from(other.get_version()).expect("key versions are small"),
-                hash: CoreHash::compute_from(&[PEER_ID_LABEL, &other.to_bytes()].concat())
+            // Each version is named: a new kind of `PublicKey` that is not the key of a node
+            // must not get an id here without a decision.
+            PublicKey::PublicKeyV1(_) => Self::KeyHash {
+                version: u8::try_from(public_key.get_version()).expect("key versions are small"),
+                hash: CoreHash::compute_from(&[PEER_ID_LABEL, &public_key.to_bytes()].concat())
                     .into_bytes(),
             },
         }
@@ -179,6 +181,17 @@ mod tests {
     use super::*;
     use core_serialization::DeserializeError;
     use core_signature::KeyPair;
+
+    /// The text of an id, in its `H...` form or as a public key, is refused before it is decoded
+    /// when it is longer than any id or key: decoding these would take more than half an hour.
+    #[test]
+    fn a_text_longer_than_any_id_or_key_is_refused_at_once() {
+        let long = "2".repeat(4 << 20);
+        let started = std::time::Instant::now();
+        assert!(PeerId::from_str(&format!("{KEY_HASH_PREFIX}{long}")).is_err());
+        assert!(PeerId::from_str(&format!("P{long}")).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
+    }
 
     fn read(bytes: &[u8]) -> Option<(usize, PeerId)> {
         PeerIdDeserializer::new()
