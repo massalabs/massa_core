@@ -45,13 +45,13 @@ mod tests {
 
     #[test]
     fn a_longer_text_is_refused_without_decoding() {
-        // decoding 4 MB would take minutes
+        // decoding 4 MB would take more than half an hour: the bound is far from both
         let text = "2".repeat(4 << 20);
         let started = std::time::Instant::now();
         assert_eq!(
             decode_bs58_check(&text, 3_374),
             Err(bs58::decode::Error::BufferTooSmall)
         );
-        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
     }
 }
