@@ -53,8 +53,13 @@ pub fn encode_check(payload: &[u8]) -> String {
 }
 
 /// The payload of a base58check string, checksum verified and removed: the same result as
-/// `bs58::decode(text).with_check(None)`. Errors are described in text.
-pub fn decode_check(text: &str) -> Result<Vec<u8>, String> {
+/// `bs58::decode(text).with_check(None)`. Errors are described in text. A text whose payload would
+/// be longer than `max_payload` bytes is refused before it is decoded: the time still grows with
+/// the square of the length.
+pub fn decode_check(text: &str, max_payload: usize) -> Result<Vec<u8>, String> {
+    if text.len() > core_hash::max_bs58_text_length(max_payload) {
+        return Err("too long".to_string());
+    }
     if text.len() <= SHORT_STRING {
         return bs58::decode(text)
             .with_check(None)
@@ -202,7 +207,7 @@ mod tests {
                     "plain encode, length {len}, round {round}"
                 );
                 assert_eq!(
-                    decode_check(&expected).unwrap(),
+                    decode_check(&expected, payload.len()).unwrap(),
                     payload,
                     "decode, length {len}"
                 );
@@ -229,7 +234,7 @@ mod tests {
             changed[at] = if changed[at] == b'2' { b'3' } else { b'2' };
             let changed = String::from_utf8(changed).unwrap();
             assert!(
-                decode_check(&changed).is_err(),
+                decode_check(&changed, len).is_err(),
                 "length {len}: a changed digit was accepted"
             );
             assert!(bs58::decode(&changed).with_check(None).into_vec().is_err());
@@ -238,12 +243,12 @@ mod tests {
                 let mut text = text.clone();
                 text.insert(text.len() / 2, bad);
                 assert!(
-                    decode_check(&text).is_err(),
+                    decode_check(&text, 4_000).is_err(),
                     "length {len}: {bad:?} accepted"
                 );
             }
             // cut short
-            assert!(decode_check(&text[..text.len() - 1]).is_err());
+            assert!(decode_check(&text[..text.len() - 1], 4_000).is_err());
         }
     }
 
@@ -253,7 +258,7 @@ mod tests {
         let text = encode_check(&payload);
         let started = std::time::Instant::now();
         for _ in 0..20 {
-            assert_eq!(decode_check(&text).unwrap().len(), 3374);
+            assert_eq!(decode_check(&text, 3374).unwrap().len(), 3374);
         }
         let per_decode = started.elapsed() / 20;
         // bs58 needs milliseconds; this takes tens of microseconds in release. Loose bound for
