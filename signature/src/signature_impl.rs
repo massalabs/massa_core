@@ -4,8 +4,8 @@ use crate::error::CoreSignatureError;
 
 use aws_lc_rs::digest::{Context as DigestContext, SHA512};
 use aws_lc_rs::signature::{
-    KeyPair as _, PqdsaKeyPair, PqdsaSigningAlgorithm, PqdsaVerificationAlgorithm,
-    UnparsedPublicKey, ML_DSA_65, ML_DSA_65_SIGNING,
+    KeyPair as _, ParsedPublicKey, PqdsaKeyPair, PqdsaSigningAlgorithm, PqdsaVerificationAlgorithm,
+    PqdsaVerifier, ML_DSA_65, ML_DSA_65_SIGNING,
 };
 use ed25519_dalek::{Signer, Verifier};
 
@@ -85,35 +85,42 @@ impl MlDsaKeyPair {
 //   and the application context `ctx` empty:
 //   `M' = Prefix || Label || len(ctx) || ctx || SHA-512(M)`, 32 + 30 + 1 + 0 + 64 = 127 bytes,
 //   Prefix = "CompositeAlgorithmSignatures2025", Label = "COMPSIG-MLDSA65-Ed25519-SHA512";
-// * the ML-DSA-65 component signs M' (pure ML-DSA, FIPS 204), the Ed25519 component signs M'
-//   (pure Ed25519, RFC 8032); a signature is valid only if both components verify (Section 3.3);
+// * the ML-DSA-65 component signs M' with the Label as its ML-DSA context (pure ML-DSA,
+//   FIPS 204, `ctx = Label`), the Ed25519 component signs M' (pure Ed25519, RFC 8032); a
+//   signature is valid only if both components verify (Sections 3.2 and 3.3);
 // * public key = `mldsaPK || ed25519PK` (1952 + 32 bytes), signature = `mldsaSig || ed25519Sig`
 //   (3309 + 64 bytes), plain concatenation (Sections 4.1 and 4.3). On the wire, as every
 //   version: `version varint (1) || those bytes`.
 //
-// Deviations from RFC 10073:
+// A version 1 signature of M is therefore a signature of `id-MLDSA65-Ed25519-SHA512` that any
+// implementation of RFC 10073 verifies, and the test vector of its Appendix E verifies here
+// (`test_v1_rfc10073_test_vectors`). The ML-DSA component, taken out of a composite signature,
+// is not a valid ML-DSA-65 signature with the empty context.
 //
-// 1. The ML-DSA component signs and verifies with an EMPTY ML-DSA context, where Section 3.2
-//    passes the Label as `mldsa_ctx`. aws-lc-rs 1.19.0, the ML-DSA of the node, only does pure
-//    ML-DSA with an empty context (`PqdsaKeyPair::sign(msg, sig)`,
-//    `UnparsedPublicKey::verify(msg, sig)`; the `EVP_PKEY_CTX` hook that could set a context is
-//    crate-private), and an empty-context signature cannot be turned into one with a context
-//    (the context is hashed into the ML-DSA message representative). The domain separation
-//    stays in M', which starts with the Prefix and the Label. What it changes: the ML-DSA
-//    component, stripped from a composite signature, is a valid empty-context ML-DSA-65
-//    signature of M' under the component key, where RFC 10073 makes it valid only with the
-//    composite Label as context. It matters only if that component key also signs elsewhere
-//    with an empty context; here it never does (point 2): no key version signs with ML-DSA-65
-//    alone. Version 1 signatures are therefore not interoperable with RFC 10073 verifiers for
-//    their ML-DSA part; the Ed25519 part is.
-// 2. Private key: the wire secret stays `version (1) || 32 bytes` like version 0, instead of
-//    `mldsaSeed || ed25519SK` (Section 4.2). Both component secrets are derived from those 32
-//    bytes S (Section 3.1.1 allows a key generation that expands one seed):
-//    `mldsaSeed = SHA-512("massa/key-v1/ML-DSA-65 seed" || S)[0..32]` and
-//    `ed25519SK = SHA-512("massa/key-v1/Ed25519 secret" || S)[0..32]` (two labels of 27 ASCII
-//    bytes, which name the key version: another label gives other keys). The same 32 bytes
-//    used as a key of version 0, or directly as an ML-DSA-65 seed, thus give keys that are not
-//    the component keys: no component key is reused (Section 3.1, 9.3).
+// One deviation from RFC 10073, in the private key only: the wire secret stays
+// `version (1) || 32 bytes` like version 0, instead of `mldsaSeed || ed25519SK` (Section 4.2).
+// Both component secrets are derived from those 32 bytes S (Section 3.1.1 allows a key
+// generation that expands one seed):
+// `mldsaSeed = SHA-512("massa/key-v1/ML-DSA-65 seed" || S)[0..32]` and
+// `ed25519SK = SHA-512("massa/key-v1/Ed25519 secret" || S)[0..32]` (two labels of 27 ASCII
+// bytes, which name the key version: another label gives other keys). The same 32 bytes used
+// as a key of version 0, or directly as an ML-DSA-65 seed, thus give keys that are not the
+// component keys: no component key is reused (Section 3.1, 9.3).
+//
+// What a version 1 signature guarantees, and what it does not:
+//
+// * Nobody can sign a message the key did not sign as long as ONE of the two components
+//   holds (EUF-CMA): forging needs a forgery of ML-DSA-65 and one of Ed25519.
+// * DO NOT RELY ON STRONG UNFORGEABILITY (SUF-CMA): a signature is not the only one of its
+//   message. Whoever breaks one component, Ed25519 with a quantum computer for instance, can
+//   replace that half of an existing signature and get a second valid signature of the same
+//   message, without being able to sign anything new. Signing is randomized as well: the
+//   owner of the key gets another signature each time (the ML-DSA component is hedged).
+//   So nothing may take a signature, or a hash that covers it, for the identity of what was
+//   signed: replay protection, deduplication, "already used" marks and evidence of a double
+//   signature must be keyed on the signed content, never on the signature bytes. This holds
+//   for every key version: write code that would stay right if a version 0 signature were
+//   not unique either.
 
 /// Version 1: the fixed prefix of the message representative M' (RFC 10073, Section 2.2)
 const COMPOSITE_PREFIX: &[u8; 32] = b"CompositeAlgorithmSignatures2025";
@@ -231,7 +238,8 @@ impl CompositeKeyPair {
     }
 
     /// The composite signature of the message representative `representative`,
-    /// `mldsaSig || ed25519Sig` (RFC 10073, Section 3.2, step 4; empty ML-DSA context)
+    /// `mldsaSig || ed25519Sig` (RFC 10073, Section 3.2, step 4): the ML-DSA component signs
+    /// with the Label as its context, the Ed25519 component has none.
     fn sign_representative(
         &self,
         representative: &[u8],
@@ -241,7 +249,11 @@ impl CompositeKeyPair {
         let len = self
             .mldsa
             .key
-            .sign(representative, &mut signature[..mldsa_size])
+            .sign_with_context(
+                representative,
+                COMPOSITE_LABEL,
+                &mut signature[..mldsa_size],
+            )
             .map_err(|_| {
                 CoreSignatureError::SignatureError(
                     "ML-DSA-65+Ed25519 signing failed: ML-DSA-65 component".to_string(),
@@ -300,8 +312,9 @@ impl CompositePublicKey {
     }
 
     /// Checks the composite signature `signature` of the message representative
-    /// `representative`: valid only if both components verify (RFC 10073, Section 3.3; empty
-    /// ML-DSA context). The Ed25519 check is the one of version 0 (RFC 8032, cofactorless).
+    /// `representative`: valid only if both components verify (RFC 10073, Section 3.3; the
+    /// Label is the ML-DSA context). The Ed25519 check is the one of version 0 (RFC 8032,
+    /// cofactorless).
     fn verify_representative(
         &self,
         representative: &[u8],
@@ -322,25 +335,32 @@ impl CompositePublicKey {
 
 impl CompositePublicKey {
     /// Checks the ML-DSA-65 component of the composite signature `signature` of the message
-    /// representative `representative` (empty ML-DSA context). Half of the check: the Ed25519
-    /// component is checked by the caller, alone or in a batch (`verify_signature_batch`).
+    /// representative `representative`, with the Label as ML-DSA context (RFC 10073, Section
+    /// 3.3). Half of the check: the Ed25519 component is checked by the caller, alone or in a
+    /// batch (`verify_signature_batch`).
     fn verify_mldsa_component(
         &self,
         representative: &[u8],
         signature: &CompositeSignatureBytes,
     ) -> Result<(), CoreSignatureError> {
-        UnparsedPublicKey::new(
-            COMPOSITE_MLDSA.verification,
-            &self.bytes[..COMPOSITE_MLDSA.public_key_size],
-        )
-        .verify(representative, signature.mldsa_component())
-        .map_err(|_| {
+        let invalid = || {
             CoreSignatureError::SignatureError(
                 "Signature verification failed: invalid ML-DSA-65 component of an \
                  ML-DSA-65+Ed25519 signature"
                     .to_string(),
             )
-        })
+        };
+        // The key is parsed at each check, as it was before the context: a key of the wrong
+        // size or encoding fails here like a wrong signature.
+        let mldsa_key = ParsedPublicKey::new(
+            COMPOSITE_MLDSA.verification,
+            &self.bytes[..COMPOSITE_MLDSA.public_key_size],
+        )
+        .map_err(|_| invalid())?;
+        PqdsaVerifier::new(&mldsa_key)
+            .map_err(|_| invalid())?
+            .verify_with_context(representative, COMPOSITE_LABEL, signature.mldsa_component())
+            .map_err(|_| invalid())
     }
 }
 
@@ -630,7 +650,7 @@ impl KeyPair {
 #[transition::impl_version(versions("1"), structures("KeyPair", "Signature", "PublicKey"))]
 impl KeyPair {
     /// Returns the composite ML-DSA-65 + Ed25519 signature (RFC 10073, empty application
-    /// context, empty ML-DSA context) of the hash bytes: both components sign the message
+    /// context) of the hash bytes: both components sign the message
     /// representative `M'` of the hash.
     pub fn sign(&self, hash: &Hash) -> Result<Signature, CoreSignatureError> {
         let representative = composite_message_representative(hash.to_bytes(), &[]);
@@ -1225,7 +1245,7 @@ impl PublicKey {
     }
 
     /// Checks that `signature` is the composite ML-DSA-65 + Ed25519 signature (RFC 10073, empty
-    /// application context, empty ML-DSA context) of the hash bytes under this public key:
+    /// application context) of the hash bytes under this public key:
     /// both components must verify.
     pub fn verify_signature(
         &self,
@@ -2323,18 +2343,30 @@ mod tests {
                 .verify(&representative, &rfc_ed25519)
                 .is_ok());
 
-            // The RFC signs the ML-DSA component with the Label as ML-DSA context; here the
-            // context is empty (aws-lc-rs 1.19.0 has no other, deviation 1 at the top of this
-            // file): the RFC's ML-DSA component, hence its composite signature, does not verify.
-            assert!(UnparsedPublicKey::new(&ML_DSA_65, &pk[..1952])
+            // The RFC's signature verifies here, both components: the ML-DSA one with the
+            // Label as its context, as Section 3.2 signs it.
+            let mldsa_key =
+                PqdsaVerifier::new(&ParsedPublicKey::new(&ML_DSA_65, &pk[..1952]).unwrap())
+                    .unwrap();
+            assert!(mldsa_key
+                .verify_with_context(&representative, COMPOSITE_LABEL, &rfc_signature[..3309])
+                .is_ok());
+            // not with the empty context, nor with another one
+            assert!(mldsa_key
                 .verify(&representative, &rfc_signature[..3309])
                 .is_err());
-            assert!(public_key
-                .verify_representative(
-                    &representative,
-                    &CompositeSignatureBytes(Arc::from(rfc_signature))
-                )
+            assert!(mldsa_key
+                .verify_with_context(&representative, b"another", &rfc_signature[..3309])
                 .is_err());
+            assert!(
+                public_key
+                    .verify_representative(
+                        &representative,
+                        &CompositeSignatureBytes(Arc::from(rfc_signature))
+                    )
+                    .is_ok(),
+                "{signature_field} of RFC 10073 verifies"
+            );
             // ours verifies under the RFC key, both components
             assert!(public_key
                 .verify_representative(&representative, &ours)
@@ -2428,15 +2460,21 @@ mod tests {
                 .is_err());
         }
 
-        // Stripping: each component taken out on its own does not verify the hash, since it
-        // signed M', not the hash. The ML-DSA-65 component as a pure ML-DSA-65 signature under
-        // the component key (it is one of M', deviation 1 at the top of this file), the Ed25519
-        // component as a key and a signature of version 0.
-        let mldsa_key = UnparsedPublicKey::new(&ML_DSA_65, &key[1..1 + 1952]);
+        // Stripping: each component taken out on its own verifies nothing elsewhere. The
+        // ML-DSA-65 component is a signature of M' with the Label as context: as a pure
+        // ML-DSA-65 signature with the empty context it verifies neither M' nor the hash. The
+        // Ed25519 component, as a key and a signature of version 0, does not verify the hash:
+        // it signed M'.
+        let mldsa_key =
+            PqdsaVerifier::new(&ParsedPublicKey::new(&ML_DSA_65, &key[1..1 + 1952]).unwrap())
+                .unwrap();
         let representative = composite_message_representative(hash.to_bytes(), &[]);
         assert!(mldsa_key
-            .verify(&representative, &bytes[1..1 + 3309])
+            .verify_with_context(&representative, COMPOSITE_LABEL, &bytes[1..1 + 3309])
             .is_ok());
+        assert!(mldsa_key
+            .verify(&representative, &bytes[1..1 + 3309])
+            .is_err());
         assert!(mldsa_key
             .verify(hash.to_bytes(), &bytes[1..1 + 3309])
             .is_err());
@@ -2557,8 +2595,8 @@ mod tests {
         })
         .collect();
         let vectors = serde_json::json!({
-            "about": "Key version 1 (ML-DSA-65 + Ed25519, RFC 10073 composite with an empty \
-                      ML-DSA context): public keys derived from 32-byte test secrets, and \
+            "about": "Key version 1 (ML-DSA-65 + Ed25519, the composite of RFC 10073, \
+                      id-MLDSA65-Ed25519-SHA512): public keys derived from 32-byte test secrets, and \
                       signatures by core_signature (Rust) and by node:crypto (sign_with_node.mjs). \
                       Test keys only.",
             "cases": cases,
