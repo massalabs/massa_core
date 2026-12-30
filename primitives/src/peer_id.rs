@@ -49,11 +49,23 @@ impl PeerId {
             PublicKey::PublicKeyV0(public_key) => Self::Ed25519(*public_key),
             // Each version is named: a new kind of `PublicKey` that is not the key of a node
             // must not get an id here without a decision.
-            PublicKey::PublicKeyV1(_) => Self::KeyHash {
-                version: u8::try_from(public_key.get_version()).expect("key versions are small"),
-                hash: CoreHash::compute_from(&[PEER_ID_LABEL, &public_key.to_bytes()].concat())
-                    .into_bytes(),
-            },
+            PublicKey::PublicKeyV1(_) => Self::key_hash(public_key),
+            // A reference to a registered key (version 127) is not the key of a node. It gets
+            // a hashed id like any other key, rather than a panic on a value that can come
+            // from outside: no handshake can prove that id, since a node proves its id with a
+            // signature and a reference signs nothing. This arm is the resolution of merging
+            // the peer id and the registry reference in this branch; the decision is to be
+            // taken where the two meet for good.
+            PublicKey::PublicKeyV127(_) => Self::key_hash(public_key),
+        }
+    }
+
+    /// The hashed id of a key that is not an Ed25519 one
+    fn key_hash(public_key: &PublicKey) -> Self {
+        Self::KeyHash {
+            version: u8::try_from(public_key.get_version()).expect("key versions are small"),
+            hash: CoreHash::compute_from(&[PEER_ID_LABEL, &public_key.to_bytes()].concat())
+                .into_bytes(),
         }
     }
 
