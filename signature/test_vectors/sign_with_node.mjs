@@ -9,7 +9,7 @@
 // This script derives the keys again from the secrets, refuses to go on if a public key or a
 // message representative differs or if a signature of core_signature does not verify, then
 // adds its own signature to each case. test_v1_cross_check_with_node_crypto checks the result.
-// Needs Node.js 24.7 or later with OpenSSL 3.5 or later (ML-DSA).
+// Needs Node.js 24.8 or later with OpenSSL 3.5 or later (ML-DSA, and its context string).
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 
@@ -61,11 +61,17 @@ for (const c of vectors.cases) {
   const verifies =
     theirs[0] === KEY_VERSION &&
     theirs.length === 1 + MLDSA_SIGNATURE + 64 &&
-    verify(null, m, publicKey("mldsa65", raw.subarray(0, MLDSA_PUBLIC_KEY)), theirs.subarray(1, 1 + MLDSA_SIGNATURE)) &&
+    verify(null, m, { key: publicKey("mldsa65", raw.subarray(0, MLDSA_PUBLIC_KEY)), context: LABEL }, theirs.subarray(1, 1 + MLDSA_SIGNATURE)) &&
+    // the context is bound: the same component does not verify with the empty one
+    !verify(null, m, publicKey("mldsa65", raw.subarray(0, MLDSA_PUBLIC_KEY)), theirs.subarray(1, 1 + MLDSA_SIGNATURE)) &&
     verify(null, m, publicKey("ed25519", raw.subarray(MLDSA_PUBLIC_KEY)), theirs.subarray(1 + MLDSA_SIGNATURE));
   if (!verifies) fail(`signatureRust of secret ${c.secret} does not verify`);
-  // pure ML-DSA with the empty context, as core_signature signs and verifies it
-  c.signatureNode = Buffer.concat([Buffer.from([KEY_VERSION]), sign(null, m, mldsa), sign(null, m, ed25519)]).toString("hex");
+  // RFC 10073: pure ML-DSA with the Label as context, pure Ed25519, both over M'
+  c.signatureNode = Buffer.concat([
+    Buffer.from([KEY_VERSION]),
+    sign(null, m, { key: mldsa, context: LABEL }),
+    sign(null, m, ed25519),
+  ]).toString("hex");
 }
 writeFileSync(file, JSON.stringify(vectors, null, 2) + "\n");
 console.log(`${vectors.cases.length} cases: keys and message representatives agree, signatures of core_signature verify, signatures of node:crypto added`);
