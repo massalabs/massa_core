@@ -29,7 +29,7 @@ mod tests {
 
     #[test]
     fn every_payload_within_the_limit_is_decoded() {
-        for length in [0, 1, 32, 33, 64, 1_985, 3_374] {
+        for length in [0, 1, 32, 33, 64, 2_050, 3_406] {
             // the longest and the shortest texts of a length: 0xff and 0x00 bytes
             for byte in [0xff, 0x00, 0x01] {
                 let payload = vec![byte; length];
@@ -49,7 +49,7 @@ mod tests {
         let text = "2".repeat(4 << 20);
         let started = std::time::Instant::now();
         assert_eq!(
-            decode_bs58_check(&text, 3_374),
+            decode_bs58_check(&text, 3_406),
             Err(bs58::decode::Error::BufferTooSmall)
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(60));
