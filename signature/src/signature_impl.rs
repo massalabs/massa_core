@@ -557,7 +557,7 @@ impl FromStr for KeyPair {
         match chars.next() {
             Some(prefix) if prefix == SECRET_PREFIX => {
                 let data = chars.collect::<String>();
-                let decoded_bs58_check = core_hash::decode_bs58_check(&data, MAX_SECRET_KEY_BYTES)
+                let decoded_bs58_check = crate::base58::decode_check(&data, MAX_SECRET_KEY_BYTES)
                     // the text is not repeated: it may be a secret key but for one character
                     .map_err(|_| {
                         CoreSignatureError::ParsingError("bad secret key bs58".to_string())
@@ -696,7 +696,7 @@ impl std::fmt::Display for KeyPair {
             f,
             "{}{}",
             SECRET_PREFIX,
-            bs58::encode(self.to_bytes()).with_check().into_string()
+            crate::base58::encode_check(&self.to_bytes())
         )
     }
 }
@@ -1123,10 +1123,10 @@ impl FromStr for PublicKey {
         match chars.next() {
             Some(prefix) if prefix == PUBLIC_PREFIX => {
                 let data = chars.collect::<String>();
-                let decoded_bs58_check = core_hash::decode_bs58_check(&data, MAX_PUBLIC_KEY_BYTES)
+                let decoded_bs58_check = crate::base58::decode_check(&data, MAX_PUBLIC_KEY_BYTES)
                     .map_err(|_| {
-                        CoreSignatureError::ParsingError("Bad public key bs58".to_owned())
-                    })?;
+                    CoreSignatureError::ParsingError("Bad public key bs58".to_owned())
+                })?;
                 PublicKey::from_bytes(&decoded_bs58_check)
             }
             _ => Err(CoreSignatureError::ParsingError(
@@ -1265,7 +1265,7 @@ impl std::fmt::Display for PublicKey {
             f,
             "{}{}",
             PUBLIC_PREFIX,
-            bs58::encode(self.to_bytes()).with_check().into_string()
+            crate::base58::encode_check(&self.to_bytes())
         )
     }
 }
@@ -1533,7 +1533,7 @@ impl Signature {
 
     /// Serialize a `Signature` using `bs58` encoding with checksum.
     pub fn to_bs58_check(&self) -> String {
-        bs58::encode(self.to_bytes()).with_check().into_string()
+        crate::base58::encode_check(&self.to_bytes())
     }
 
     /// Return the total length after serialization
@@ -1594,7 +1594,7 @@ impl FromStr for Signature {
     /// ```
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let data = s.chars().collect::<String>();
-        let decoded_bs58_check = core_hash::decode_bs58_check(&data, MAX_SIGNATURE_BYTES)
+        let decoded_bs58_check = crate::base58::decode_check(&data, MAX_SIGNATURE_BYTES)
             .map_err(|_| CoreSignatureError::ParsingError("bad signature bs58".to_owned()))?;
         Signature::from_bytes(&decoded_bs58_check)
     }
@@ -1644,7 +1644,7 @@ impl Signature {
     /// let deserialized: Signature = Signature::from_bs58_check(&serialized).unwrap();
     /// ```
     pub fn from_bs58_check(data: &str) -> Result<Signature, CoreSignatureError> {
-        core_hash::decode_bs58_check(data, MAX_SIGNATURE_BYTES)
+        crate::base58::decode_check(data, MAX_SIGNATURE_BYTES)
             .map_err(|err| {
                 CoreSignatureError::ParsingError(format!(
                     "signature bs58_check parsing error: {}",
@@ -1739,7 +1739,7 @@ impl Signature {
     /// let serialized: String = signature.to_bs58_check();
     /// ```
     pub fn to_bs58_check(&self) -> String {
-        bs58::encode(self.to_bytes()).with_check().into_string()
+        crate::base58::encode_check(&self.to_bytes())
     }
 
     /// Return the total length after serialization
@@ -1815,7 +1815,7 @@ impl Signature {
     /// let deserialized: Signature = Signature::from_bs58_check(&serialized).unwrap();
     /// ```
     pub fn from_bs58_check(data: &str) -> Result<Signature, CoreSignatureError> {
-        core_hash::decode_bs58_check(data, MAX_SIGNATURE_BYTES)
+        crate::base58::decode_check(data, MAX_SIGNATURE_BYTES)
             .map_err(|err| {
                 CoreSignatureError::ParsingError(format!(
                     "signature bs58_check parsing error: {}",
