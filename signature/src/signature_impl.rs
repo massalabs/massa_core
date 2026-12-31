@@ -270,22 +270,22 @@ fn composite_message_representative(message: &[u8], ctx: &[u8]) -> Vec<u8> {
 }
 
 /// Version 1: a component secret derived from the 32-byte secret, `SHA-512(label || secret)`
-/// truncated to `N` bytes, 64 at most
+/// truncated to the `N` bytes of `derived`, 64 at most. It is written into the caller's array, which
+/// the caller wipes: returned by value, it would leave a copy in this function's stack frame.
 fn composite_derive_secret<const N: usize>(
     label: &[u8],
     secret: &[u8; MLDSA_SEED_SIZE_BYTES],
-) -> [u8; N] {
+    derived: &mut [u8; N],
+) {
     let mut context = DigestContext::new(&SHA512);
     context.update(label);
     context.update(secret);
     let mut digest = context.finish();
-    let mut derived = [0u8; N];
     derived.copy_from_slice(&digest.as_ref()[..N]);
     // The digest holds the derived secret and aws-lc-rs has no way to wipe one: it is overwritten
     // with the digest of nothing, which `black_box` keeps the compiler from leaving out.
     digest = DigestContext::new(&SHA512).finish();
     std::hint::black_box(&mut digest);
-    derived
 }
 
 /// Version 1 key pair: the 32-byte secret, which is its serialized form, and the two component
@@ -304,8 +304,10 @@ impl CompositeKeyPair {
     /// passed by reference all the way, so that the only copies are the one this key pair keeps
     /// and the ones the callers wipe.
     fn from_secret(secret: &[u8; MLDSA_SEED_SIZE_BYTES]) -> Result<Self, CoreSignatureError> {
-        let mut mldsa_seed = composite_derive_secret(COMPOSITE_MLDSA_SEED_LABEL, secret);
-        let mut p384_scalar = composite_derive_secret(COMPOSITE_P384_SECRET_LABEL, secret);
+        let mut mldsa_seed = [0u8; MLDSA_SEED_SIZE_BYTES];
+        let mut p384_scalar = [0u8; P384_SCALAR_SIZE];
+        composite_derive_secret(COMPOSITE_MLDSA_SEED_LABEL, secret, &mut mldsa_seed);
+        composite_derive_secret(COMPOSITE_P384_SECRET_LABEL, secret, &mut p384_scalar);
         let key_pair = Self::from_components(secret, &mldsa_seed, &p384_scalar);
         mldsa_seed.zeroize();
         p384_scalar.zeroize();
