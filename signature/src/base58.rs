@@ -2,7 +2,7 @@
 //!
 //! The `bs58` crate converts digit by digit: its time grows with the square of the length. That
 //! is nothing for a version 0 key or signature (32 and 64 bytes), but the version 1 ones are long:
-//! a 1,985-byte public key and a 3,374-byte signature (about 2,700 and 4,600 characters). With `bs58`,
+//! a 2,050-byte public key and a 3,406-byte signature (about 2,800 and 4,700 characters). With `bs58`,
 //! decoding such a signature takes milliseconds, and a node parses one for every operation it
 //! receives in text form.
 //!
@@ -181,8 +181,8 @@ mod tests {
     fn same_strings_and_payloads_as_bs58() {
         let mut rng = rand::rngs::StdRng::seed_from_u64(58);
         let mut lengths: Vec<usize> = (0..300).collect();
-        // around the version 1 public key (1,985 bytes) and signature (3,374 bytes)
-        lengths.extend([1984, 1985, 1986, 3373, 3374, 3375, 4096, 5000]);
+        // around the version 1 public key (2,050 bytes) and signature (3,406 bytes)
+        lengths.extend([2049, 2050, 2051, 3405, 3406, 3407, 4096, 5000]);
         for len in lengths {
             for round in 0..4 {
                 let mut payload = vec![0u8; len];
@@ -224,7 +224,7 @@ mod tests {
     #[test]
     fn damaged_strings_refused() {
         let mut rng = rand::rngs::StdRng::seed_from_u64(59);
-        for len in [200usize, 1985, 3374] {
+        for len in [200usize, 2050, 3406] {
             let mut payload = vec![0u8; len];
             rng.fill_bytes(&mut payload);
             let text = encode_check(&payload);
@@ -257,12 +257,12 @@ mod tests {
     /// both.
     #[test]
     fn a_long_signature_is_faster_than_with_bs58() {
-        let payload = vec![0xa5u8; 3374];
+        let payload = vec![0xa5u8; 3406];
         let text = encode_check(&payload);
         let time = |decode: &dyn Fn() -> usize| {
             let started = std::time::Instant::now();
             for _ in 0..10 {
-                assert_eq!(decode(), 3374);
+                assert_eq!(decode(), 3406);
             }
             started.elapsed()
         };
@@ -273,7 +273,7 @@ mod tests {
                 .unwrap()
                 .len()
         });
-        let ours = time(&|| decode_check(&text, 3374).unwrap().len());
+        let ours = time(&|| decode_check(&text, 3406).unwrap().len());
         assert!(
             ours * 10 < reference,
             "{ours:?} against {reference:?} with bs58"
