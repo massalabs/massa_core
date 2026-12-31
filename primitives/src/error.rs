@@ -34,6 +34,8 @@ pub enum ModelsError {
     AddressParseError(String),
     /// node id parsing error
     NodeIdParseError,
+    /// peer id parsing error
+    PeerIdParseError,
     /// block id parsing error
     BlockIdParseError,
     /// operation id parsing error

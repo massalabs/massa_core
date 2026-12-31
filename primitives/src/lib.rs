@@ -32,6 +32,8 @@ pub mod ledger;
 pub mod node;
 /// operations
 pub mod operation;
+/// identity of a node on the peer-to-peer network
+pub mod peer_id;
 /// pre-hashed trait, for hash less hashmap/set
 pub mod prehash;
 /// rolls
