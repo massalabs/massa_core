@@ -36,6 +36,10 @@ mockall_wrap = { path = "./mockall-wrap" }
 # Common dependencies
 transition = { git = "https://github.com/massalabs/transition.git", "rev" = "93fa3bf82f9f5ff421c78536879b7fd1b948ca75" }
 aes-gcm = "0.10"
+# "unstable": ML-DSA with a context string (`PqdsaKeyPair::sign_with_context`,
+# `PqdsaVerifier::verify_with_context`), which the composite signature of key version 1 needs
+# (RFC 10073). The version is exact because that part of the API may change between releases.
+aws-lc-rs = { version = "=1.20.0", features = ["unstable"] }
 bitvec = "1.0"
 blake3 = "=1.5"
 bs58 = "=0.5"
@@ -58,4 +62,5 @@ serial_test = "2.0"
 thiserror = "1.0"
 time = "0.3"
 tracing = "0.1"
+zeroize = { version = "1.7", features = ["derive"] }
 unsigned-varint = "0.8"

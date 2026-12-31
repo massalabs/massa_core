@@ -5,9 +5,7 @@ use core_signature::PublicKey;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
 /// `NodeId` wraps a public key to uniquely identify a node.
-#[derive(
-    Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd, SerializeDisplay, DeserializeFromStr,
-)]
+#[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd, SerializeDisplay, DeserializeFromStr)]
 pub struct NodeId(PublicKey);
 
 const NODEID_PREFIX: char = 'N';
@@ -20,7 +18,7 @@ impl NodeId {
 
     /// Get the public key of the `NodeId`.
     pub fn get_public_key(&self) -> PublicKey {
-        self.0
+        self.0.clone()
     }
 }
 
@@ -62,10 +60,9 @@ impl std::str::FromStr for NodeId {
         match chars.next() {
             Some(prefix) if prefix == NODEID_PREFIX => {
                 let data = chars.collect::<String>();
-                let decoded_bs58_check = bs58::decode(data)
-                    .with_check(None)
-                    .into_vec()
-                    .map_err(|_| ModelsError::NodeIdParseError)?;
+                let decoded_bs58_check =
+                    core_hash::decode_bs58_check(&data, core_signature::MAX_PUBLIC_KEY_BYTES)
+                        .map_err(|_| ModelsError::NodeIdParseError)?;
                 Ok(NodeId(PublicKey::from_bytes(&decoded_bs58_check)?))
             }
             _ => Err(ModelsError::NodeIdParseError),
