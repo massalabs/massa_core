@@ -135,6 +135,10 @@ impl MlDsaKeyPair {
 //   signature must be keyed on the signed content, never on the signature bytes. This holds
 //   for every key version: write code that would stay right if a version 0 signature were
 //   not unique either.
+// * A SIGNATURE DOES NOT SAY WHICH KEY MADE IT: from a signature and its message anyone can compute
+//   another P-384 point under which its ECDSA half verifies, and so, with the same ML-DSA half,
+//   another version 1 public key that accepts it. What is signed must name the key or its
+//   address, as the signed objects of this workspace do: their id covers the key.
 
 /// Version 1: the fixed prefix of the message representative M' (RFC 10073, Section 2.2)
 const COMPOSITE_PREFIX: &[u8; 32] = b"CompositeAlgorithmSignatures2025";
@@ -274,9 +278,13 @@ fn composite_derive_secret<const N: usize>(
     let mut context = DigestContext::new(&SHA512);
     context.update(label);
     context.update(secret);
-    let digest = context.finish();
+    let mut digest = context.finish();
     let mut derived = [0u8; N];
     derived.copy_from_slice(&digest.as_ref()[..N]);
+    // The digest holds the derived secret and aws-lc-rs has no way to wipe one: it is overwritten
+    // with the digest of nothing, which `black_box` keeps the compiler from leaving out.
+    digest = DigestContext::new(&SHA512).finish();
+    std::hint::black_box(&mut digest);
     derived
 }
 
